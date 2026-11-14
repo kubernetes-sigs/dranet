@@ -162,6 +162,9 @@ type NetworkDriver struct {
 	// nriConnected is true while the NRI plugin has a connection to the
 	// container runtime. Only runNRI changes it.
 	nriConnected atomic.Bool
+
+	// vfioBinder performs the vfio-pci rebind. Nil means sysfs; tests set a fake.
+	vfioBinder pciBinder
 }
 
 type Option func(*NetworkDriver)

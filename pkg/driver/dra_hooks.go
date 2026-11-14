@@ -255,6 +255,21 @@ func (np *NetworkDriver) prepareResourceClaim(ctx context.Context, claim *resour
 	return kubeletplugin.PrepareResult{}
 }
 
+// deviceMetadata returns the identity of the claim request an allocated device
+// serves, which RunPodSandbox needs to write its KEP-5304 metadata file.
+func (np *NetworkDriver) deviceMetadata(claim *resourceapi.ResourceClaim, result resourceapi.DeviceRequestAllocationResult) *DeviceMetadata {
+	pool := result.Pool
+	if pool == "" {
+		pool = np.nodeName
+	}
+	return &DeviceMetadata{
+		Request:      result.Request,
+		Pool:         pool,
+		ClaimUID:     claim.UID,
+		PodClaimName: claim.Annotations[resourceapi.PodResourceClaimAnnotation],
+	}
+}
+
 // prepareDevice resolves, validates, and persists the configuration of an allocated
 // device for a specific pod.
 // If the device configuration has already been stored for the given pod, it reuses
@@ -266,7 +281,10 @@ func (np *NetworkDriver) prepareResourceClaim(ctx context.Context, claim *resour
 func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Handle, claim *resourceapi.ResourceClaim, podUID types.UID, result resourceapi.DeviceRequestAllocationResult, rulesByTable map[int][]apis.RuleConfig) error {
 	// Idempotency check: reuse the device configuration if it already exists, as a
 	// second resolution would allocate new profile resources and leak the stored ones.
-	if _, ok := np.podConfigStore.GetDeviceConfig(podUID, result.Device); ok {
+	if stored, ok := np.podConfigStore.GetDeviceConfig(podUID, result.Device); ok {
+		if stored.VFIO != nil {
+			return np.prepareVFIODevice(claim, podUID, result, nil, &stored)
+		}
 		klog.V(4).Infof("device %s of pod %s is already prepared, reusing the stored configuration", result.Device, podUID)
 		return nil
 	}
@@ -297,6 +315,12 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		return errors.Join(configErrors...)
 	}
 
+	// The cloud provider and profile configurations describe the network
+	// interface, which a VFIO device does not have, so they are not merged.
+	if userConf.VFIO != nil {
+		return np.prepareVFIODevice(claim, podUID, result, userConf, nil)
+	}
+
 	mergedConf, err := np.getDeviceNetworkConfig(result.Device, claim, userConf)
 	if err != nil {
 		return err
@@ -325,10 +349,6 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		klog.Warningf("Failed to find device %s in inventory for claim %s", result.Device, claim.UID)
 	}
 
-	pool := result.Pool
-	if pool == "" {
-		pool = np.nodeName
-	}
 	deviceCfg := DeviceConfig{
 		Claim: types.NamespacedName{
 			Namespace: claim.Namespace,
@@ -336,12 +356,7 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		},
 		NetworkInterfaceConfigInPod: netconf,
 		DeviceSnapshot:              deviceSnapshot,
-		Metadata: &DeviceMetadata{
-			Request:      result.Request,
-			Pool:         pool,
-			ClaimUID:     claim.UID,
-			PodClaimName: claim.Annotations[resourceapi.PodResourceClaimAnnotation],
-		},
+		Metadata:                    np.deviceMetadata(claim, result),
 	}
 
 	// IB-only path: device has RDMA capability but no netdev interface.
@@ -614,6 +629,12 @@ func (np *NetworkDriver) unprepareResourceClaims(ctx context.Context, claims []k
 }
 
 func (np *NetworkDriver) unprepareResourceClaim(_ context.Context, claim kubeletplugin.NamespacedObject) error {
+	// The functions the claim gave through VFIO are bound back before
+	// DeleteClaim drops their records. Until that succeeds the records are
+	// kept and kubelet retries.
+	if err := np.restoreVFIODevices(claim.NamespacedName); err != nil {
+		return err
+	}
 	for _, podUID := range np.podConfigStore.ListPods() {
 		podCfg, ok := np.podConfigStore.GetPodConfig(podUID)
 		if !ok {

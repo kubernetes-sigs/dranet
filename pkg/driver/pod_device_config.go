@@ -77,6 +77,9 @@ type DeviceConfig struct {
 	// device metadata files in RunPodSandbox and bind-mount them in
 	// CreateContainer.
 	Metadata *DeviceMetadata `json:"metadata,omitempty"`
+
+	// VFIO is set when the device was given to the Pod through VFIO.
+	VFIO *VFIOState `json:"vfio,omitempty"`
 }
 
 // NetworkInterfaceState is the driver-recorded runtime counterpart of an
@@ -377,6 +380,20 @@ func (s *PodConfigStore) DeleteClaim(claim types.NamespacedName) []types.UID {
 		}
 	}
 	return pods
+}
+
+// DeleteDeviceConfig removes the configuration of one device of the Pod, and
+// the Pod with its last device.
+func (s *PodConfigStore) DeleteDeviceConfig(podUID types.UID, deviceName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteDeviceLocked(podUID, deviceName)
+}
+
+// IsPersistent reports whether the store is backed by a checkpoint that
+// survives restarts of DRANET.
+func (s *PodConfigStore) IsPersistent() bool {
+	return s.checkpointer != nil
 }
 
 // deleteDeviceLocked removes the configuration of one device of the Pod, and
