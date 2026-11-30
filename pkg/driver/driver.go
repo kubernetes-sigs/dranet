@@ -56,7 +56,30 @@ const (
 	// starts at nriInitialBackoff and doubles up to nriMaxBackoff.
 	nriInitialBackoff = time.Second
 	nriMaxBackoff     = 16 * time.Second
+
+	// startPollInterval is the time between two checks of a condition in Start.
+	startPollInterval = 100 * time.Millisecond
 )
+
+// startTimeout is the time that Start gives to the first connection of the NRI
+// plugin and to the registration of the DRA plugin in the kubelet, together.
+// It is a variable so that the tests can use a shorter time.
+//
+// A start takes less than 2s on a kind node: the NRI plugin connects in
+// milliseconds, and the plugin manager of the kubelet reconciles one time each
+// second. The timeout is longer for two reasons:
+//   - When the runtime does not serve the NRI socket, runNRI stops the driver
+//     after 15s (maxAttempts failures with waits of 1s, 2s, 4s and 8s) with
+//     an error that shows the cause. The timeout must not end the start
+//     before that.
+//   - The NRI stub has no time limit when it waits for the runtime to
+//     configure the plugin. Only this timeout ends that wait.
+//
+// It must also stay below the time that the startup probe of the DaemonSet
+// gives to the container: 70s (failureThreshold 14 x periodSeconds 5). The
+// difference is for the setup before Start, which includes the discovery of
+// the cloud provider.
+var startTimeout = 30 * time.Second
 
 // This interface is our internal contract for the behavior we need from a *kubeletplugin.Helper, created specifically so we can fake it in tests.
 type pluginHelper interface {
@@ -176,7 +199,8 @@ func New(driverName string, kubeClient kubernetes.Interface, nodeName string, po
 }
 
 // Start starts the NRI plugin, the DRA plugin, the inventory and the
-// publication of the resources.
+// publication of the resources. It returns an error if the NRI plugin is not
+// connected and the DRA plugin is not registered before startTimeout.
 func (np *NetworkDriver) Start(ctx context.Context) error {
 	// register the NRI plugin
 	nriOpts := []stub.Option{
@@ -212,12 +236,16 @@ func (np *NetworkDriver) Start(ctx context.Context) error {
 		}
 	}()
 
+	// The two waits below share one timeout. See startTimeout.
+	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+
 	// Connect the NRI plugin before the DRA plugin starts. When the DRA plugin
 	// is registered, the kubelet can create the sandbox of a pod without a new
 	// NodePrepareResources call, if the claims of the pod are already
 	// prepared. The runtime must have the NRI plugin at that time, or the pod
 	// starts without its network interfaces.
-	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(context.Context) (bool, error) {
+	err := wait.PollUntilContextCancel(startCtx, startPollInterval, true, func(context.Context) (bool, error) {
 		return np.nriConnected.Load(), nil
 	})
 	if err != nil {
@@ -247,7 +275,7 @@ func (np *NetworkDriver) Start(ctx context.Context) error {
 		return fmt.Errorf("start kubelet plugin: %w", err)
 	}
 	np.draPlugin = d
-	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 30*time.Second, true, func(context.Context) (bool, error) {
+	err = wait.PollUntilContextCancel(startCtx, startPollInterval, true, func(context.Context) (bool, error) {
 		status := np.draPlugin.RegistrationStatus()
 		if status == nil {
 			return false, nil
@@ -255,7 +283,7 @@ func (np *NetworkDriver) Start(ctx context.Context) error {
 		return status.PluginRegistered, nil
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("DRA plugin is not registered with kubelet: %w", err)
 	}
 	np.draRegistered.Store(true)
 

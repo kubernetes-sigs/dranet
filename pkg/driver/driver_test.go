@@ -378,6 +378,72 @@ func TestStartConnectsNRIBeforeDRA(t *testing.T) {
 	}
 }
 
+// TestStartHasOneTimeout checks that the NRI connection and the DRA
+// registration share startTimeout, and that the error shows the step that did
+// not complete.
+func TestStartHasOneTimeout(t *testing.T) {
+	timeout := 2 * time.Second
+	previous := startTimeout
+	startTimeout = timeout
+	t.Cleanup(func() { startTimeout = previous })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Use /tmp so Unix socket paths stay under Linux's 108-byte sun_path limit.
+	rootDir, err := os.MkdirTemp("/tmp", "dranet-start-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rootDir) })
+	if err := os.MkdirAll(filepath.Join(rootDir, "plugins_registry"), 0750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// The NRI plugin uses 3/4 of the timeout to connect. There is no kubelet,
+	// so the DRA plugin is not registered.
+	fakeNri := &fakeNriStub{startFn: func(ctx context.Context) error {
+		select {
+		case <-time.After(3 * timeout / 4):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	np := &NetworkDriver{
+		driverName:     "test.driver",
+		nodeName:       "node-1",
+		kubeClient:     fake.NewSimpleClientset(),
+		nriPlugin:      fakeNri,
+		netdb:          newFakeInventoryDB(),
+		podConfigStore: mustNewPodConfigStore(),
+		kubeletRootDir: rootDir,
+		clock:          testingclock.NewFakeClock(time.Now()),
+	}
+	t.Cleanup(func() {
+		cancel()
+		fakeNri.Stop()
+		if np.draPlugin != nil {
+			np.draPlugin.Stop()
+		}
+	})
+
+	start := time.Now()
+	err = np.Start(ctx)
+	elapsed := time.Since(start)
+
+	if err == nil || !strings.Contains(err.Error(), "DRA plugin is not registered") {
+		t.Fatalf("Start() = %v, want an error that the DRA plugin is not registered", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Start() = %v, want %v", err, context.DeadlineExceeded)
+	}
+	// With a timeout for each step, Start returns after 7/4 of the timeout.
+	if elapsed > 3*timeout/2 {
+		t.Errorf("Start() returned after %v, want %v: the DRA registration must use the time that the NRI connection did not use", elapsed, timeout)
+	}
+}
+
 func TestRunNRIReconnectBackoffAndReset(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -134,7 +134,7 @@ spec:
           httpGet:
             path: /healthz
             port: 9177
-          failureThreshold: 12
+          failureThreshold: 14
           periodSeconds: 5
         readinessProbe:
           httpGet:
