@@ -61,10 +61,10 @@ scope of this page.
 
 Some service providers already label their nodes with the East-West topology,
 for example `topology.k8s.aws/network-node-layer-N` on Amazon EKS and
-`cloud.google.com/gce-topology-block` on GKE. On these clusters you do not
-need Topograph: a scheduler can use the labels of the provider directly.
+`cloud.google.com/gce-topology-block` on GKE. On these clusters a scheduler
+can use the labels of the provider directly.
 
-Topograph is still useful there, because it writes the same
+Topograph can still be useful there, because it writes the same
 `fabric.topograph.run/tier-N` labels whatever the source of the topology is.
 Workloads that use these labels run without changes when you move them from
 one cloud to another, or from a cloud to an on-premises cluster. To convert
@@ -144,11 +144,37 @@ value.
 ## 3. Run the job
 
 A `PodGroup` with a topology constraint on the tier-0 label places all its
-Pods on nodes with the same tier-0 value, or none of them. Each Pod requests
-its network devices from DRANET with a `ResourceClaimTemplate`, here named
-`rdma-nic`, as described in the [quick start](/docs/quick-start):
+Pods on nodes with the same tier-0 value, or none of them. The following
+example defines a `DeviceClass` for RDMA-capable devices and a
+`ResourceClaimTemplate` named `rdma-nic`. Each Pod gets its own claim
+requesting one device from DRANET. Create the template and Pods in the same
+namespace. See the [quick start](/docs/quick-start) for more about claims.
 
 ```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: rdma.dra.net
+spec:
+  selectors:
+  - cel:
+      expression: device.driver == "dra.net"
+  - cel:
+      expression: 'has(device.attributes["dra.net"].rdma) && device.attributes["dra.net"].rdma'
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: rdma-nic
+spec:
+  spec:
+    devices:
+      requests:
+      - name: nic
+        exactly:
+          deviceClassName: rdma.dra.net
+          count: 1
+---
 apiVersion: scheduling.k8s.io/v1beta1
 kind: PodGroup
 metadata:
