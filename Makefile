@@ -27,13 +27,18 @@ build-dranet:
 build-dranetctl:
 	go build -v -o "$(OUT_DIR)/dranetctl" ./cmd/dranetctl
 
+build-test-tools: build-mockpci
+
+build-mockpci:
+	go build -v -o "$(OUT_DIR)/mockpci" ./cmd/mockpci
+
 clean:
 	rm -rf "$(OUT_DIR)/"
 
 test:
 	CGO_ENABLED=1 go test -v -race -count 1 ./...
 
-e2e-test:
+e2e-test: build-test-tools
 	bats --verbose-run tests/
 
 # Fast integration tests against a single node kind cluster; dranet runs as a
