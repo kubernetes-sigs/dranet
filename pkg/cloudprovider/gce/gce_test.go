@@ -221,9 +221,6 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 		IPv6:      []string{"2001:db8:1234:5678::/64"},
 	}
 	bareIface := gceNetworkInterface{Mac: mac}
-	ipvlanConfig := func() *apis.NetworkConfig {
-		return &apis.NetworkConfig{Interface: apis.InterfaceConfig{Type: apis.InterfaceTypeIPVLAN}}
-	}
 
 	// Host NIC values deliberately differ from the metadata so each override
 	// case shows which source was used.
@@ -235,6 +232,8 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 		IPv6:        []string{"fd36:0:4:2047:1000::/72"},
 		GatewayIPv6: "fe80::99",
 	}
+	mrdmaIface := metadataIPv6Iface
+	mrdmaIface.NicType = "MRDMA"
 	irdmaIface := metadataIPv6Iface
 	irdmaIface.NicType = "IRDMA"
 
@@ -245,6 +244,7 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 		ifName      string
 		iface       gceNetworkInterface
 		config      *apis.NetworkConfig
+		wantProfile *apis.NetworkConfig
 		wantAddrs   int
 		wantRange   string
 		wantGateway string
@@ -252,23 +252,29 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 		nilIPAM     bool
 	}{
 		{
-			name:      "dual-stack subinterface allocates one address per family",
-			mac:       mac,
-			iface:     dualStackIface,
-			config:    ipvlanConfig(),
+			name:  "dual-stack subinterface allocates one address per family",
+			mac:   mac,
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			wantAddrs: 2,
 		},
 		{
-			name:   "empty MAC returns nil",
-			mac:    "",
-			iface:  dualStackIface,
-			config: ipvlanConfig(),
+			name:  "empty MAC returns nil",
+			mac:   "",
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 		},
 		{
-			name:   "MAC not found returns nil",
-			mac:    "aa:bb:cc:dd:ee:ff",
-			iface:  dualStackIface,
-			config: ipvlanConfig(),
+			name:  "MAC not found returns nil",
+			mac:   "aa:bb:cc:dd:ee:ff",
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 		},
 		{
 			name:   "non-subinterface config returns nil",
@@ -277,32 +283,82 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 			config: &apis.NetworkConfig{},
 		},
 		{
-			name:    "subinterface without cloud ranges returns error",
-			mac:     mac,
-			iface:   bareIface,
-			config:  ipvlanConfig(),
+			name:  "subinterface without cloud ranges returns error",
+			mac:   mac,
+			iface: bareIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			wantErr: true,
 		},
 		{
-			name:    "subinterface without IPAM returns error",
-			mac:     mac,
-			iface:   dualStackIface,
-			config:  ipvlanConfig(),
+			name:  "subinterface without IPAM returns error",
+			mac:   mac,
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			nilIPAM: true,
 			wantErr: true,
 		},
 		{
-			name:      "static addresses are reserved not allocated",
-			mac:       mac,
-			iface:     dualStackIface,
-			config:    &apis.NetworkConfig{Interface: apis.InterfaceConfig{Type: apis.InterfaceTypeIPVLAN, Addresses: []string{"10.24.3.5/32"}}},
+			name:  "static addresses are reserved not allocated",
+			mac:   mac,
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:      apis.InterfaceTypeIPVLAN,
+				Addresses: []string{"10.24.3.5/32"},
+			}},
 			wantAddrs: 0,
 		},
 		{
-			name:    "invalid IPv6 metadata returns error",
-			mac:     mac,
-			iface:   gceNetworkInterface{Mac: mac, IPv6: []string{"not-an-ip"}},
-			config:  ipvlanConfig(),
+			name:  "unnumbered subinterface skips IPAM",
+			mac:   mac,
+			iface: dualStackIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:       apis.InterfaceTypeIPVLAN,
+				Addressing: apis.AddressingModeUnnumbered,
+			}},
+		},
+		{
+			name:  "unnumbered IRDMA subinterface defaults addrGenMode to none",
+			mac:   mac,
+			iface: irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:       apis.InterfaceTypeIPVLAN,
+				Addressing: apis.AddressingModeUnnumbered,
+			}},
+			wantProfile: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				AddrGenMode: ptr.To[int32](1),
+			}},
+		},
+		{
+			name:  "unnumbered IRDMA subinterface keeps explicit addrGenMode",
+			mac:   mac,
+			iface: irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:        apis.InterfaceTypeIPVLAN,
+				Addressing:  apis.AddressingModeUnnumbered,
+				AddrGenMode: ptr.To[int32](0),
+			}},
+		},
+		{
+			name:  "unnumbered IRDMA subinterface below IPv6 minimum MTU skips addrGenMode default",
+			mac:   mac,
+			iface: irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:       apis.InterfaceTypeIPVLAN,
+				Addressing: apis.AddressingModeUnnumbered,
+				MTU:        ptr.To[int32](1200),
+			}},
+		},
+		{
+			name:  "invalid IPv6 metadata returns error",
+			mac:   mac,
+			iface: gceNetworkInterface{Mac: mac, IPv6: []string{"not-an-ip"}},
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			wantErr: true,
 		},
 		{
@@ -310,8 +366,10 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 			mac:         mac,
 			machineType: "a5x-highgpu-4g-metal",
 			ifName:      "eth-host",
-			iface:       metadataIPv6Iface,
-			config:      ipvlanConfig(),
+			iface:       mrdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			wantAddrs:   1,
 			wantRange:   "fd36:0:4:2047:c00:c0de::/96",
 			wantGateway: "fe80::1",
@@ -322,7 +380,9 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 			machineType: "a3-ultragpu-8g",
 			ifName:      "eth-host",
 			iface:       metadataIPv6Iface,
-			config:      ipvlanConfig(),
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
 			wantAddrs:   1,
 			wantRange:   "fd36:0:4:2047:1000:c0de::/96",
 			wantGateway: "fe80::99",
@@ -332,35 +392,109 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 			mac:         mac,
 			machineType: "a5x-highgpu-4g-metal",
 			ifName:      "eth-noroute",
-			iface:       metadataIPv6Iface,
-			config:      ipvlanConfig(),
-			wantErr:     true,
+			iface:       mrdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
+			wantErr: true,
 		},
 		{
 			name:        "A5X missing host NIC returns error",
 			mac:         mac,
 			machineType: "a5x-highgpu-4g-metal",
 			ifName:      "missing-nic",
-			iface:       metadataIPv6Iface,
-			config:      ipvlanConfig(),
-			wantErr:     true,
+			iface:       mrdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
+			wantErr: true,
 		},
 		{
-			name:        "A5X IRDMA subinterface returns error",
+			name:        "A5X IRDMA numbered subinterface returns error",
 			mac:         mac,
 			machineType: "a5x-highgpu-4g-metal",
 			ifName:      "eth-host",
 			iface:       irdmaIface,
-			config:      ipvlanConfig(),
-			wantErr:     true,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:       apis.InterfaceTypeIPVLAN,
+				Addressing: apis.AddressingModeStatic,
+			}},
+			wantErr: true,
 		},
 		{
-			name:        "A5X IRDMA passthrough returns nil",
+			name:        "A5X IRDMA subinterface with static addresses returns error",
 			mac:         mac,
 			machineType: "a5x-highgpu-4g-metal",
 			ifName:      "eth-host",
+			iface:       irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:      apis.InterfaceTypeIPVLAN,
+				Addresses: []string{"fd36:0:4:2047:c00:c0de::5/128"},
+			}},
+			wantErr: true,
+		},
+		{
+			name:        "A5X IRDMA bare IPVLAN returns error",
+			mac:         mac,
+			machineType: "a5x-highgpu-4g-metal",
+			ifName:      "eth-host",
+			iface:       irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
+			wantErr: true,
+		},
+		{
+			name:        "A5X IRDMA passthrough skips host discovery",
+			mac:         mac,
+			machineType: "a5x-highgpu-4g-metal",
+			ifName:      "missing-nic",
 			iface:       irdmaIface,
 			config:      &apis.NetworkConfig{},
+		},
+		{
+			name:        "TPU8i IRDMA numbered subinterface returns error",
+			mac:         mac,
+			machineType: "tpu8i-standard-2t-metal",
+			iface:       irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:       apis.InterfaceTypeIPVLAN,
+				Addressing: apis.AddressingModeStatic,
+			}},
+			wantErr: true,
+		},
+		{
+			name:        "TPU8i IRDMA subinterface with static addresses returns error",
+			mac:         mac,
+			machineType: "tpu8i-standard-2t-metal",
+			iface:       irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type:      apis.InterfaceTypeIPVLAN,
+				Addresses: []string{"fd36:0:4:2047:1000:c0de::5/128"},
+			}},
+			wantErr: true,
+		},
+		{
+			name:        "TPU8i IRDMA bare IPVLAN returns error",
+			mac:         mac,
+			machineType: "tpu8i-standard-2t-metal",
+			iface:       irdmaIface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
+			wantErr: true,
+		},
+		{
+			name:        "TPU8i non-IRDMA subinterface keeps metadata prefix and gateway",
+			mac:         mac,
+			machineType: "tpu8i-standard-2t-metal",
+			iface:       metadataIPv6Iface,
+			config: &apis.NetworkConfig{Interface: apis.InterfaceConfig{
+				Type: apis.InterfaceTypeIPVLAN,
+			}},
+			wantAddrs:   1,
+			wantRange:   "fd36:0:4:2047:1000:c0de::/96",
+			wantGateway: "fe80::99",
 		},
 	}
 
@@ -376,6 +510,12 @@ func testGetProfileConfig_Namespaced(t *testing.T) {
 				t.Fatalf("GetProfileConfig() error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if tt.wantErr {
+				return
+			}
+			if tt.wantProfile != nil {
+				if diff := cmp.Diff(tt.wantProfile, got); diff != "" {
+					t.Fatalf("GetProfileConfig() mismatch (-want +got):\n%s", diff)
+				}
 				return
 			}
 			if tt.wantAddrs == 0 {
