@@ -36,6 +36,7 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/dranet/internal/nlwrap"
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/cloudprovider"
@@ -197,17 +198,36 @@ func (g *GCEInstance) GetProfileConfig(id cloudprovider.DeviceIdentifiers, claim
 		return nil, nil
 	}
 
+	// An unnumbered subinterface carries no addresses, so it needs no IPAM
+	// allocation, source routing, or machine-specific address discovery.
+	if config != nil && config.Interface.IsSubinterface() && config.Interface.Addressing == apis.AddressingModeUnnumbered {
+		ipv6MTU := config.Interface.MTU == nil || *config.Interface.MTU >= apis.MinIPv6MTU
+		// Default IRDMA to no IPv6 link-local address unless addrGenMode is set.
+		if interfaceForMac.NicType == "IRDMA" && config.Interface.AddrGenMode == nil && ipv6MTU {
+			return &apis.NetworkConfig{Interface: apis.InterfaceConfig{AddrGenMode: ptr.To[int32](1)}}, nil
+		}
+		return nil, nil
+	}
+
 	switch g.Type {
 	case "a5x-highgpu-4g-metal", "a5x-highgpu-4g-metal-nolssd":
+		// IRDMA subinterfaces must be unnumbered, which is handled above.
 		if interfaceForMac.NicType == "IRDMA" && config != nil && config.Interface.IsSubinterface() {
-			return nil, fmt.Errorf("subinterfaces are not supported on IRDMA device %q, only Passthrough is allowed", id.Name)
+			return nil, fmt.Errorf("IRDMA device %q only supports Passthrough or unnumbered subinterfaces", id.Name)
 		}
-		var err error
-		if interfaceForMac.IPv6, err = getNICIPv6Prefix(id.Name); err != nil {
-			return nil, fmt.Errorf("discovering IPv6 prefix from host for device %q: %w", id.Name, err)
+		if interfaceForMac.NicType == "MRDMA" && config != nil && config.Interface.IsSubinterface() {
+			var err error
+			if interfaceForMac.IPv6, err = getNICIPv6Prefix(id.Name); err != nil {
+				return nil, fmt.Errorf("discovering IPv6 prefix from host for device %q: %w", id.Name, err)
+			}
+			if interfaceForMac.GatewayIPv6, err = getIPv6DefaultGateway(id.Name); err != nil {
+				return nil, fmt.Errorf("discovering IPv6 gateway from host for device %q: %w", id.Name, err)
+			}
 		}
-		if interfaceForMac.GatewayIPv6, err = getIPv6DefaultGateway(id.Name); err != nil {
-			return nil, fmt.Errorf("discovering IPv6 gateway from host for device %q: %w", id.Name, err)
+	case "tpu8i-standard-2t", "tpu8i-standard-2t-metal":
+		// IRDMA subinterfaces must be unnumbered, which is handled above.
+		if interfaceForMac.NicType == "IRDMA" && config != nil && config.Interface.IsSubinterface() {
+			return nil, fmt.Errorf("IRDMA device %q only supports Passthrough or unnumbered subinterfaces", id.Name)
 		}
 	}
 
