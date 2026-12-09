@@ -72,6 +72,11 @@ type DeviceConfig struct {
 	// RDMADevice holds RDMA-specific configurations if the network device
 	// has associated RDMA capabilities.
 	RDMADevice RDMAConfig `json:"rdmaDevice,omitempty"`
+
+	// Metadata holds the claim request identity needed to write KEP-5304
+	// device metadata files in RunPodSandbox and bind-mount them in
+	// CreateContainer.
+	Metadata *DeviceMetadata `json:"metadata,omitempty"`
 }
 
 // NetworkInterfaceState is the driver-recorded runtime counterpart of an
