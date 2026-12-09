@@ -786,6 +786,7 @@ func TestGetDeviceNetworkConfigWithWebhook(t *testing.T) {
 		expectedMTU       int32
 		expectedProfile   string
 		expectedIPVlan    *apis.IPVlanConfig
+		expectedVRF       *apis.VRFConfig
 	}{
 		{
 			name:              "No configurations provided",
@@ -856,6 +857,23 @@ func TestGetDeviceNetworkConfigWithWebhook(t *testing.T) {
 			expectedAddresses: []string{"192.168.1.10/24"},
 			expectedMTU:       1400,
 			expectedProfile:   "cloud-profile",
+			expectedError:     false,
+		},
+		{
+			// The device VRF keeps its own name, so it must not take the table of
+			// a profile VRF with another name. The table comes from the name.
+			name:     "Cloud provider VRF does not take the table of a Profile VRF with another name",
+			userConf: &apis.NetworkConfig{},
+			cloudConfResponse: &apis.NetworkConfig{
+				Profile:   "cloud-profile",
+				Interface: apis.InterfaceConfig{VRF: &apis.VRFConfig{Name: "a"}},
+			},
+			profileResponse: &apis.NetworkConfig{
+				Interface: apis.InterfaceConfig{VRF: &apis.VRFConfig{Name: "c", Table: ptr.To(7)}},
+			},
+			profileStatusCode: http.StatusOK,
+			expectedProfile:   "cloud-profile",
+			expectedVRF:       &apis.VRFConfig{Name: "a", Table: ptr.To(apis.TableIDForName("a"))},
 			expectedError:     false,
 		},
 		{
@@ -1039,6 +1057,10 @@ func TestGetDeviceNetworkConfigWithWebhook(t *testing.T) {
 				if diff := cmp.Diff(tc.expectedIPVlan, mergedConf.Interface.IPVlan); diff != "" {
 					t.Errorf("Unexpected ipvlan config (-want +got):\n%s", diff)
 				}
+			}
+
+			if diff := cmp.Diff(tc.expectedVRF, mergedConf.Interface.VRF); diff != "" {
+				t.Errorf("Unexpected VRF config (-want +got):\n%s", diff)
 			}
 		})
 	}
