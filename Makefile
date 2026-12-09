@@ -57,6 +57,10 @@ helm-lint:
 update:
 	go mod tidy
 
+.PHONY: update-pciids
+update-pciids:
+	hack/update-pciids.sh
+
 .PHONY: fmt
 fmt:
 	@find . -name '*.go' -not -path './vendor*' -not -path './third_party*' -exec gofmt -s -w {} +
