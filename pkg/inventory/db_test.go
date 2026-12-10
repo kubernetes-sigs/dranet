@@ -1104,6 +1104,142 @@ func TestAddRDMAAttributesStandalone(t *testing.T) {
 	})
 }
 
+func TestIndexGlobalUnicastAddrs(t *testing.T) {
+	mustAddr := func(linkIdx int, cidr string) netlink.Addr {
+		t.Helper()
+		a, err := netlink.ParseAddr(cidr)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", cidr, err)
+		}
+		a.LinkIndex = linkIdx
+		return *a
+	}
+
+	if got := indexGlobalUnicastAddrs(nil); got != nil {
+		t.Fatalf("indexGlobalUnicastAddrs(nil) = %v, want nil", got)
+	}
+
+	addrs := []netlink.Addr{
+		{LinkIndex: 1}, // nil IPNet must be ignored safely
+		mustAddr(1, "127.0.0.1/8"),
+		mustAddr(1, "::1/128"),
+		mustAddr(2, "10.0.0.2/24"),
+		mustAddr(2, "fe80::1/64"),
+		mustAddr(2, "169.254.1.1/16"),
+		mustAddr(2, "fd00::2/64"),
+		mustAddr(3, "224.0.0.1/32"),
+		mustAddr(4, "192.0.2.10/24"),
+	}
+
+	got := indexGlobalUnicastAddrs(addrs)
+	if len(got) != 2 {
+		t.Fatalf("len(indexGlobalUnicastAddrs) = %d, want 2 (links 2 and 4): %+v", len(got), got)
+	}
+
+	gotLink2 := make([]string, 0, len(got[2]))
+	for _, a := range got[2] {
+		gotLink2 = append(gotLink2, a.IPNet.String())
+	}
+	if diff := cmp.Diff([]string{"10.0.0.2/24", "fd00::2/64"}, gotLink2); diff != "" {
+		t.Errorf("link 2 addrs mismatch (-want +got):\n%s", diff)
+	}
+
+	gotLink4 := make([]string, 0, len(got[4]))
+	for _, a := range got[4] {
+		gotLink4 = append(gotLink4, a.IPNet.String())
+	}
+	if diff := cmp.Diff([]string{"192.0.2.10/24"}, gotLink4); diff != "" {
+		t.Errorf("link 4 addrs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDiscoverNetworkInterfacesBulkAddrs(t *testing.T) {
+	userns.Run(t, testDiscoverNetworkInterfacesBulkAddrs_Namespaced, syscall.CLONE_NEWNET)
+}
+
+func testDiscoverNetworkInterfacesBulkAddrs_Namespaced(t *testing.T) {
+	if err := netlink.LinkSetUp(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "lo"}}); err != nil {
+		t.Fatalf("failed to bring lo up: %v", err)
+	}
+
+	addDummy := func(name string, cidrs ...string) {
+		t.Helper()
+		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
+		if err := netlink.LinkAdd(dummy); err != nil {
+			t.Fatalf("LinkAdd(%s): %v", name, err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatalf("LinkByName(%s): %v", name, err)
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			t.Fatalf("LinkSetUp(%s): %v", name, err)
+		}
+		for _, cidr := range cidrs {
+			addr, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				t.Fatalf("ParseAddr(%q): %v", cidr, err)
+			}
+			if addr.IP.To4() == nil {
+				addr.Flags = unix.IFA_F_NODAD
+			}
+			if err := netlink.AddrAdd(link, addr); err != nil {
+				t.Fatalf("AddrAdd(%s, %s): %v", name, cidr, err)
+			}
+		}
+	}
+
+	addDummy("bulk0", "10.10.0.1/24", "fd00:10::1/64")
+	addDummy("bulk1", "10.20.0.1/24")
+	addDummy("bulk2")
+
+	db := New()
+	devices := publishedDevices(db.discoverNetworkInterfaces(nil))
+
+	check := func(ifName, wantV4, wantV6 string) {
+		t.Helper()
+		dev := findDevice(devices, ifName)
+		if dev == nil {
+			t.Fatalf("device %s not discovered", ifName)
+		}
+		gotV4 := ""
+		if a, ok := dev.Attributes[apis.AttrIPv4]; ok && a.StringValue != nil {
+			gotV4 = *a.StringValue
+		}
+		if gotV4 != wantV4 {
+			t.Errorf("%s AttrIPv4 = %q, want %q", ifName, gotV4, wantV4)
+		}
+		gotV6 := ""
+		if a, ok := dev.Attributes[apis.AttrIPv6]; ok && a.StringValue != nil {
+			gotV6 = *a.StringValue
+		}
+		if gotV6 != wantV6 {
+			t.Errorf("%s AttrIPv6 = %q, want %q", ifName, gotV6, wantV6)
+		}
+	}
+
+	check("bulk0", "10.10.0.1/24", "fd00:10::1/64")
+	check("bulk1", "10.20.0.1/24", "")
+	check("bulk2", "", "")
+
+	// Verify bulk AddrList discovery matches direct per-link addLinkAttributes.
+	for _, ifName := range []string{"bulk0", "bulk1", "bulk2"} {
+		link, err := netlink.LinkByName(ifName)
+		if err != nil {
+			t.Fatalf("LinkByName(%s): %v", ifName, err)
+		}
+		want := &resourceapi.Device{
+			Name:       ifName,
+			Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{},
+		}
+		addLinkAttributes(want, link)
+		got := findDevice(devices, ifName)
+		if diff := cmp.Diff(want.Attributes, got.Attributes); diff != "" {
+			t.Errorf("%s attributes mismatch between discoverNetworkInterfaces and addLinkAttributes (-want +got):\n%s", ifName, diff)
+		}
+	}
+}
+
 func TestIsIBOnlyDevice(t *testing.T) {
 	rdma := func(name string) resourceapi.DeviceAttribute {
 		return resourceapi.DeviceAttribute{StringValue: ptr.To(name)}
