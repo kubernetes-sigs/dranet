@@ -19,10 +19,14 @@ package inventory
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,9 +34,11 @@ import (
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/cloudprovider"
 	"sigs.k8s.io/dranet/pkg/names"
+	"sigs.k8s.io/dranet/pkg/pcidb"
 
 	"github.com/Mellanox/rdmamap"
 	"github.com/jaypipes/ghw"
+	"github.com/jaypipes/ghw/pkg/topology"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/time/rate"
 	v1 "k8s.io/api/core/v1"
@@ -67,6 +73,10 @@ var (
 	// (userspace I/O and passthrough drivers). See
 	// isAllocatableNetworkDevice for why this list is used.
 	nonNetdevDrivers = sets.New("vfio-pci", "uio_pci_generic", "igb_uio", "pci-stub")
+
+	// ghwDiscardLogger silences ghw's repeated "topology detection disabled"
+	// stderr warning without mutating ghw's package-global logLevelVar.
+	ghwDiscardLogger = slog.New(slog.DiscardHandler)
 )
 
 type DB struct {
@@ -328,9 +338,7 @@ func (db *DB) Run(ctx context.Context) error {
 // It discovers PCI, network, and RDMA devices, adds cloud attributes,
 // filters out default interfaces, and updates the device store.
 func (db *DB) scan() []resourceapi.Device {
-	pciInfo, err := ghw.PCI(
-		ghw.WithDisableTools(),
-	)
+	pciInfo, err := scanPCI()
 	if err != nil {
 		klog.Errorf("Could not get PCI devices: %v", err)
 	}
@@ -1054,4 +1062,76 @@ func (db *DB) addPCIAttributes(devices []hostDevice, pciInfo *ghw.PCIInfo) []hos
 		}
 	}
 	return devices
+}
+
+// scanPCI enumerates host PCI devices using the cached PCI ID database.
+// It disables ghw's full topology scan (which walks every CPU core and cache
+// sysfs directory on every call) and populates PCI device NUMA nodes directly
+// from sysfs when the host has a multi-node NUMA topology.
+func scanPCI() (*ghw.PCIInfo, error) {
+	pciDB, err := pcidb.Get()
+	if err != nil {
+		return nil, err
+	}
+	pciInfo, err := ghw.PCI(
+		ghw.WithDisableTools(),
+		ghw.WithPCIDB(pciDB),
+		ghw.WithDisableTopology(),
+		ghw.WithLogger(ghwDiscardLogger),
+	)
+	if err != nil {
+		return nil, err
+	}
+	populatePCINUMANodes(pciInfo, filepath.Join(ghwChroot(), "sys"))
+	return pciInfo, nil
+}
+
+func ghwChroot() string {
+	if val, exists := os.LookupEnv("GHW_CHROOT"); exists {
+		return val
+	}
+	return "/"
+}
+
+// populatePCINUMANodes sets Device.Node for each PCI device on multi-node NUMA
+// hosts, matching ghw's topology-enabled behavior without walking per-CPU core
+// and cache sysfs trees on every scan.
+func populatePCINUMANodes(pciInfo *ghw.PCIInfo, sysRoot string) {
+	if pciInfo == nil || len(pciInfo.Devices) == 0 {
+		return
+	}
+	if countNUMANodes(filepath.Join(sysRoot, "devices", "system", "node")) == 1 {
+		return
+	}
+	pciDevicesDir := filepath.Join(sysRoot, "bus", "pci", "devices")
+	for _, dev := range pciInfo.Devices {
+		data, err := os.ReadFile(filepath.Join(pciDevicesDir, dev.Address, "numa_node"))
+		if err != nil {
+			continue
+		}
+		nodeID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || nodeID < 0 {
+			continue
+		}
+		dev.Node = &topology.Node{ID: nodeID}
+	}
+}
+
+func countNUMANodes(nodeDir string) int {
+	entries, err := os.ReadDir(nodeDir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "node") {
+			continue
+		}
+		if _, err := strconv.Atoi(name[4:]); err != nil {
+			continue
+		}
+		count++
+	}
+	return count
 }
