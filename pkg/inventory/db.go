@@ -112,6 +112,9 @@ type DB struct {
 	// deviceAttributeMachineModifiers is used to redirect the upstream
 	// topology helpers to a synthetic sysfs in unit tests.
 	deviceAttributeMachineModifiers []deviceattribute.MachineModifier
+	// infinibandSysfsPath overrides sysInfinibandPath in unit tests to point at
+	// a synthetic /sys/class/infiniband tree.
+	infinibandSysfsPath string
 }
 
 // hostDevice is the published Device plus node-local facts the driver needs
@@ -335,16 +338,18 @@ func (db *DB) scan() []resourceapi.Device {
 		klog.Errorf("Could not get PCI devices: %v", err)
 	}
 
+	rdmaDevNames := rdmamap.GetRdmaDeviceList()
+
 	// Phase 1: Discovery — find devices, set identity attributes only
 	// (PCIAddress, RDMADevice, ifName, MAC, …).
 	devices := db.discoverPCIDevices(pciInfo)
-	devices = db.discoverStandaloneRDMADevices(devices)
+	devices = db.discoverStandaloneRDMADevices(devices, rdmaDevNames)
 	devices = db.discoverNetworkInterfaces(devices)
 
 	// Phase 2: Enrichment — set derived PCI and RDMA attributes uniformly
 	// for all devices, regardless of which discovery path found them.
 	devices = db.addPCIAttributes(devices, pciInfo)
-	devices = db.addRDMAAttributes(devices)
+	devices = db.addRDMAAttributesWithRDMA(devices, rdmaDevNames)
 	devices = db.addCloudAttributes(devices)
 
 	// Remove default interface.
@@ -622,6 +627,17 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 }
 
 func (db *DB) addRDMAAttributes(devices []hostDevice) []hostDevice {
+	return db.addRDMAAttributesWithRDMA(devices, rdmamap.GetRdmaDeviceList())
+}
+
+func (db *DB) addRDMAAttributesWithRDMA(devices []hostDevice, rdmaDevNames []string) []hostDevice {
+	hasRDMADevices := len(rdmaDevNames) > 0
+	infinibandPath := db.infinibandPath()
+	var netdevToRDMA map[string]string
+	if hasRDMADevices {
+		netdevToRDMA = buildNetdevRDMAMap(infinibandPath, rdmaDevNames)
+	}
+
 	for i := range devices {
 		isRDMA := false
 		if ifName := devices[i].Attributes[apis.AttrInterfaceName].StringValue; ifName != nil && *ifName != "" {
@@ -629,9 +645,16 @@ func (db *DB) addRDMAAttributes(devices []hostDevice) []hostDevice {
 			// set, trust it; otherwise resolve and publish the kernel RDMA link name.
 			if rdmaDevAttr, ok := devices[i].Attributes[apis.AttrRDMADevice]; ok && rdmaDevAttr.StringValue != nil && *rdmaDevAttr.StringValue != "" {
 				isRDMA = true
-			} else if rdmaDevName, err := GetRdmaDevice(*ifName); err == nil && rdmaDevName != "" {
-				isRDMA = true
-				devices[i].Attributes[apis.AttrRDMADevice] = resourceapi.DeviceAttribute{StringValue: ptr.To(rdmaDevName)}
+			} else if hasRDMADevices {
+				if rdmaDevName, ok := netdevToRDMA[*ifName]; ok {
+					isRDMA = true
+					devices[i].Attributes[apis.AttrRDMADevice] = resourceapi.DeviceAttribute{StringValue: ptr.To(rdmaDevName)}
+				} else if !isVirtualAttr(devices[i].Attributes) {
+					if rdmaDevName, err := GetRdmaDevice(*ifName); err == nil && rdmaDevName != "" {
+						isRDMA = true
+						devices[i].Attributes[apis.AttrRDMADevice] = resourceapi.DeviceAttribute{StringValue: ptr.To(rdmaDevName)}
+					}
+				}
 			}
 		} else if pciAddr := devices[i].Attributes[apis.AttrPCIAddress].StringValue; pciAddr != nil && *pciAddr != "" {
 			// IB-only device: has RDMA capability but no netdev interface.
@@ -639,7 +662,7 @@ func (db *DB) addRDMAAttributes(devices []hostDevice) []hostDevice {
 			// trust it directly; otherwise look it up via rdmamap.
 			if rdmaDevAttr, ok := devices[i].Attributes[apis.AttrRDMADevice]; ok && rdmaDevAttr.StringValue != nil && *rdmaDevAttr.StringValue != "" {
 				isRDMA = true
-			} else {
+			} else if hasRDMADevices {
 				rdmaDevices := rdmamap.GetRdmaDevicesForPcidev(*pciAddr)
 				isRDMA = len(rdmaDevices) != 0
 				if isRDMA {
@@ -650,10 +673,22 @@ func (db *DB) addRDMAAttributes(devices []hostDevice) []hostDevice {
 		}
 		devices[i].Attributes[apis.AttrRDMA] = resourceapi.DeviceAttribute{BoolValue: &isRDMA}
 		if isRDMA {
-			devices[i].rdmaLinkLayers = rdmaPortLinkLayers(sysInfinibandPath, *devices[i].Attributes[apis.AttrRDMADevice].StringValue)
+			devices[i].rdmaLinkLayers = rdmaPortLinkLayers(infinibandPath, *devices[i].Attributes[apis.AttrRDMADevice].StringValue)
 		}
 	}
 	return devices
+}
+
+func (db *DB) infinibandPath() string {
+	if db.infinibandSysfsPath != "" {
+		return db.infinibandSysfsPath
+	}
+	return sysInfinibandPath
+}
+
+func isVirtualAttr(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) bool {
+	attr, ok := attrs[apis.AttrVirtual]
+	return ok && attr.BoolValue != nil && *attr.BoolValue
 }
 
 func (db *DB) addCloudAttributes(devices []hostDevice) []hostDevice {
@@ -913,7 +948,11 @@ func isAllocatableNetworkDevice(dev *ghw.PCIDevice) bool {
 // Like /sys/class/net, /sys/class/infiniband is netns-tagged, but in the
 // default shared RDMA netns mode an RDMA device stays bound to the host
 // namespace, so this scan is stable across the full device lifecycle.
-func (db *DB) discoverStandaloneRDMADevices(devices []hostDevice) []hostDevice {
+func (db *DB) discoverStandaloneRDMADevices(devices []hostDevice, rdmaDevNames []string) []hostDevice {
+	if len(rdmaDevNames) == 0 {
+		return devices
+	}
+
 	knownPCIAddresses := sets.New[string]()
 	for _, device := range devices {
 		if pciAttr, ok := device.Attributes[apis.AttrPCIAddress]; ok && pciAttr.StringValue != nil {
@@ -921,9 +960,9 @@ func (db *DB) discoverStandaloneRDMADevices(devices []hostDevice) []hostDevice {
 		}
 	}
 
-	rdmaDevNames := rdmamap.GetRdmaDeviceList()
+	infinibandPath := db.infinibandPath()
 	for _, rdmaDevName := range rdmaDevNames {
-		pciAddr, err := pciAddressForRDMADevice(sysInfinibandPath, rdmaDevName)
+		pciAddr, err := pciAddressForRDMADevice(infinibandPath, rdmaDevName)
 		if err != nil {
 			klog.Warningf("Skipping RDMA device %s: %v", rdmaDevName, err)
 			continue
