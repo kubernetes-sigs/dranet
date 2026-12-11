@@ -499,3 +499,55 @@ func TestRDMAPortLinkLayers(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildNetdevRDMAMap(t *testing.T) {
+	if got := buildNetdevRDMAMap(t.TempDir(), nil); got != nil {
+		t.Fatalf("buildNetdevRDMAMap(nil) = %v, want nil", got)
+	}
+	if got := buildNetdevRDMAMap(t.TempDir(), []string{}); got != nil {
+		t.Fatalf("buildNetdevRDMAMap(empty) = %v, want nil", got)
+	}
+
+	dir := t.TempDir()
+	files := map[string]string{
+		"mlx5_0/ports/1/gid_attrs/ndevs/0":      "eth1\n",
+		"mlx5_0/ports/1/gid_attrs/ndevs/1":      "\n",
+		"mlx5_0/ports/1/gid_attrs/ndevs/2":      "   \n",
+		"mlx5_0/ports/2/gid_attrs/ndevs/0":      "eth1.100\n",
+		"mlx5_bond_0/ports/1/gid_attrs/ndevs/0": "bond0\n",
+		"rxe0/ports/1/gid_attrs/ndevs/0":        "veth0\n",
+		"mlx5_dup/ports/1/gid_attrs/ndevs/0":    "eth1\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Devices with missing ports or missing gid_attrs/ndevs must be skipped cleanly.
+	for _, rel := range []string{"mlx5_noports", "mlx5_ib_0/ports/1"} {
+		if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := buildNetdevRDMAMap(dir, []string{"mlx5_0", "mlx5_bond_0", "rxe0", "mlx5_dup", "mlx5_noports", "mlx5_ib_0", "mlx5_absent"})
+	want := map[string]string{
+		"eth1":     "mlx5_0",
+		"eth1.100": "mlx5_0",
+		"bond0":    "mlx5_bond_0",
+		"veth0":    "rxe0",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("buildNetdevRDMAMap() mismatch (-want +got):\n%s", diff)
+	}
+
+	// Deterministic first match follows rdmaDevNames order.
+	gotReversed := buildNetdevRDMAMap(dir, []string{"mlx5_dup", "mlx5_0"})
+	if gotReversed["eth1"] != "mlx5_dup" {
+		t.Errorf("buildNetdevRDMAMap(reversed)[eth1] = %q, want %q", gotReversed["eth1"], "mlx5_dup")
+	}
+}
