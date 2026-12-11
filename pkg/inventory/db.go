@@ -418,11 +418,39 @@ func (db *DB) discoverPCIDevices(pciInfo *ghw.PCIInfo) []hostDevice {
 //   - For Network interfaces which are not associated with a PCI Device (like
 //     virtual interfaces), they are added as their own device.
 func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
-	links, err := nlwrap.LinkList()
+	var nlHandle *nlwrap.Handle
+	if h, err := nlwrap.NewHandle(); err != nil {
+		klog.Warningf("Could not open scan-scoped netlink handle, falling back to package handle: %v", err)
+	} else {
+		defer h.Close()
+		nlHandle = &h
+	}
+
+	var (
+		links []netlink.Link
+		err   error
+	)
+	if nlHandle != nil {
+		links, err = nlHandle.LinkList()
+	} else {
+		links, err = nlwrap.LinkList()
+	}
 	if err != nil {
 		klog.Errorf("Could not list network interfaces: %v", err)
 		return pciDevices
 	}
+
+	var allAddrs []netlink.Addr
+	if nlHandle != nil {
+		allAddrs, err = nlHandle.AddrList(nil, netlink.FAMILY_ALL)
+	} else {
+		allAddrs, err = nlwrap.AddrList(nil, netlink.FAMILY_ALL)
+	}
+	if err != nil {
+		klog.Errorf("Could not list network addresses: %v", err)
+		allAddrs = nil
+	}
+	ipsByIndex := indexGlobalUnicastAddrs(allAddrs)
 
 	pciDeviceMap := make(map[string]*hostDevice)
 	for i := range pciDevices {
@@ -473,7 +501,7 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 				klog.Errorf("Network interface %s has PCI address %q, but it was not found in initial PCI scan.", ifName, pciAddr)
 				continue
 			}
-			addLinkAttributes(&device.Device, link)
+			addLinkAttributesWithHandle(&device.Device, link, ipsByIndex[link.Attrs().Index], nlHandle)
 		} else {
 			// Not a PCI device.
 
@@ -488,7 +516,7 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 				Name:       names.NormalizeInterfaceName(ifName),
 				Attributes: make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute),
 			}
-			addLinkAttributes(newDevice, link)
+			addLinkAttributesWithHandle(newDevice, link, ipsByIndex[link.Attrs().Index], nlHandle)
 			otherDevices = append(otherDevices, hostDevice{
 				Device:           *newDevice,
 				parentPCIAddress: resolveParentPCIAddress(link, linksByIndex, pciAddressForNetInterface),
@@ -497,6 +525,23 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 	}
 
 	return append(pciDevices, otherDevices...)
+}
+
+// indexGlobalUnicastAddrs groups global unicast addresses by their link index
+// so discoverNetworkInterfaces can populate IPv4/IPv6 attributes from a single
+// bulk netlink dump instead of calling AddrList per interface.
+func indexGlobalUnicastAddrs(addrs []netlink.Addr) map[int][]netlink.Addr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	byLink := make(map[int][]netlink.Addr)
+	for _, addr := range addrs {
+		if addr.IPNet == nil || !addr.IP.IsGlobalUnicast() {
+			continue
+		}
+		byLink[addr.LinkIndex] = append(byLink[addr.LinkIndex], addr)
+	}
+	return byLink
 }
 
 // buildIPList joins ips with commas, stopping before any address that would
@@ -531,6 +576,14 @@ func buildIPList(ips []string, maxBytes int) (string, int) {
 }
 
 func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
+	ips, err := nlwrap.AddrList(link, netlink.FAMILY_ALL)
+	if err != nil {
+		ips = nil
+	}
+	addLinkAttributesWithHandle(device, link, ips, nil)
+}
+
+func addLinkAttributesWithHandle(device *resourceapi.Device, link netlink.Link, ips []netlink.Addr, nlHandle *nlwrap.Handle) {
 	ifName := link.Attrs().Name
 	device.Attributes[apis.AttrInterfaceName] = resourceapi.DeviceAttribute{StringValue: &ifName}
 	device.Attributes[apis.AttrMac] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().HardwareAddr.String())}
@@ -540,11 +593,11 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 	device.Attributes[apis.AttrState] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().OperState.String())}
 	device.Attributes[apis.AttrType] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Type())}
 
-	v4 := sets.Set[string]{}
-	v6 := sets.Set[string]{}
-	if ips, err := nlwrap.AddrList(link, netlink.FAMILY_ALL); err == nil && len(ips) > 0 {
+	if len(ips) > 0 {
+		v4 := sets.Set[string]{}
+		v6 := sets.Set[string]{}
 		for _, address := range ips {
-			if !address.IP.IsGlobalUnicast() {
+			if address.IPNet == nil || !address.IP.IsGlobalUnicast() {
 				continue
 			}
 
@@ -589,7 +642,7 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 	}
 
 	isEbpf := false
-	filterNames, ok := getTcFilters(link)
+	filterNames, ok := getTcFilters(nlHandle, link)
 	if ok {
 		isEbpf = true
 		device.Attributes[apis.AttrTCFilterNames] = resourceapi.DeviceAttribute{StringValue: ptr.To(strings.Join(filterNames, ","))}
