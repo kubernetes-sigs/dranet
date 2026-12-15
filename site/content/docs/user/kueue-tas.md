@@ -151,13 +151,14 @@ so the controller loads the updated mappings.
 
 #### Alternative: companion NICs with `allocationMode: All`
 
-On dedicated GPU nodes where Kueue budgets accelerators (such as
-`nvidia.com/gpu`) and every Pod claims all RDMA NICs on its node with
-`allocationMode: All`, exclude the DRANET `DeviceClass` from quota instead of
-mapping it. The `DeviceClass` object must still exist in the cluster, must not
-appear in both `deviceClassMappings` and `excludeDeviceClassNames`, and must be
-removed from `excludeDeviceClassNames` before disabling
-`KueueDRAExcludeDeviceClasses`:
+Kueue rejects `allocationMode: All` for quota-mapped `DeviceClass` entries
+because it needs a fixed per-Pod count for quota accounting. On dedicated GPU
+nodes where Kueue budgets accelerators (such as `nvidia.com/gpu`) and every Pod
+claims all RDMA NICs on its node with `allocationMode: All`, exclude the DRANET
+`DeviceClass` from quota instead of mapping it. The `DeviceClass` object must
+still exist in the cluster, must not appear in both `deviceClassMappings` and
+`excludeDeviceClassNames`, and must be removed from `excludeDeviceClassNames`
+before disabling `KueueDRAExcludeDeviceClasses`:
 
 ```yaml
 # kueue-values-companion.yaml
