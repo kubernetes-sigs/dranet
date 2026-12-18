@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/cloudprovider"
 	"sigs.k8s.io/dranet/pkg/cloudprovider/gce"
+	dranetpcidb "sigs.k8s.io/dranet/pkg/pcidb"
 
 	"github.com/jaypipes/ghw/pkg/topology"
 	userns "sigs.k8s.io/dranet/internal/testutils"
@@ -1571,5 +1572,215 @@ func testRunCanRestartAndCancelWithoutConsumer(t *testing.T) {
 	}
 	waitFor("the address update after restart", func(ipv4 *string) bool {
 		return ipv4 != nil && *ipv4 == "192.0.2.20/24"
+	})
+}
+
+func TestPopulatePCINUMANodes(t *testing.T) {
+	t.Run("multi-node NUMA sets valid nodes and skips -1 or missing", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		for _, node := range []string{"node0", "node1"} {
+			if err := os.MkdirAll(filepath.Join(sysRoot, "devices", "system", "node", node), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", node, err)
+			}
+		}
+		// Non-node entries in /sys/devices/system/node must be ignored.
+		writeTestSysfsFile(t, sysRoot, "devices/system/node/online", "0-1\n")
+		writeTestSysfsFile(t, sysRoot, "bus/pci/devices/0000:00:01.0/numa_node", "0\n")
+		writeTestSysfsFile(t, sysRoot, "bus/pci/devices/0000:00:02.0/numa_node", "1\n")
+		writeTestSysfsFile(t, sysRoot, "bus/pci/devices/0000:00:03.0/numa_node", "-1\n")
+
+		pciInfo := &ghw.PCIInfo{
+			Devices: []*ghw.PCIDevice{
+				{Address: "0000:00:01.0"},
+				{Address: "0000:00:02.0"},
+				{Address: "0000:00:03.0"},
+				{Address: "0000:00:04.0"},
+			},
+		}
+		populatePCINUMANodes(pciInfo, sysRoot)
+
+		if pciInfo.Devices[0].Node == nil || pciInfo.Devices[0].Node.ID != 0 {
+			t.Errorf("device 0 Node = %+v, want ID 0", pciInfo.Devices[0].Node)
+		}
+		if pciInfo.Devices[1].Node == nil || pciInfo.Devices[1].Node.ID != 1 {
+			t.Errorf("device 1 Node = %+v, want ID 1", pciInfo.Devices[1].Node)
+		}
+		if pciInfo.Devices[2].Node != nil {
+			t.Errorf("device 2 Node = %+v, want nil for numa_node=-1", pciInfo.Devices[2].Node)
+		}
+		if pciInfo.Devices[3].Node != nil {
+			t.Errorf("device 3 Node = %+v, want nil for missing numa_node", pciInfo.Devices[3].Node)
+		}
+	})
+
+	t.Run("single-node SMP leaves Node nil", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(sysRoot, "devices", "system", "node", "node0"), 0o755); err != nil {
+			t.Fatalf("mkdir node0: %v", err)
+		}
+		writeTestSysfsFile(t, sysRoot, "bus/pci/devices/0000:00:01.0/numa_node", "0\n")
+
+		pciInfo := &ghw.PCIInfo{
+			Devices: []*ghw.PCIDevice{{Address: "0000:00:01.0"}},
+		}
+		populatePCINUMANodes(pciInfo, sysRoot)
+
+		if pciInfo.Devices[0].Node != nil {
+			t.Errorf("single-node SMP device Node = %+v, want nil", pciInfo.Devices[0].Node)
+		}
+	})
+
+	t.Run("nil pciInfo does not panic", func(t *testing.T) {
+		populatePCINUMANodes(nil, t.TempDir())
+	})
+}
+
+func TestScanPCIMatchesGHW(t *testing.T) {
+	pciIDsContent := "1234  DRANET Test Vendor\n\t5678  DRANET Test NIC\n\t\t1234 0001  DRANET Test Subsystem\n\nC 02  Network controller\n\t00  Ethernet controller\n"
+
+	for _, tc := range []struct {
+		name      string
+		numaNodes int
+		wantNode  *int
+	}{
+		{name: "single-node SMP", numaNodes: 1, wantNode: nil},
+		{name: "multi-node NUMA", numaNodes: 2, wantNode: ptr.To(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sysRoot := filepath.Join(root, "sys")
+
+			pciIDsPath := filepath.Join(root, "pci.ids")
+			if err := os.WriteFile(pciIDsPath, []byte(pciIDsContent), 0o644); err != nil {
+				t.Fatalf("write pci.ids: %v", err)
+			}
+
+			devDir := filepath.Join(sysRoot, "devices", "pci0000:ee", "0000:ee:00.0")
+			writeTestSysfsFile(t, sysRoot, "devices/pci0000:ee/0000:ee:00.0/modalias", "pci:v00001234d00005678sv00001234sd00000001bc02sc00i00\n")
+			writeTestSysfsFile(t, sysRoot, "devices/pci0000:ee/0000:ee:00.0/numa_node", "0\n")
+			writeTestSysfsFile(t, sysRoot, "devices/pci0000:ee/0000:ee:00.0/revision", "0x01\n")
+
+			driverTarget := filepath.Join(root, "drivers", "dummy")
+			if err := os.MkdirAll(driverTarget, 0o755); err != nil {
+				t.Fatalf("mkdir driver target: %v", err)
+			}
+			if err := os.Symlink(driverTarget, filepath.Join(devDir, "driver")); err != nil {
+				t.Fatalf("symlink driver: %v", err)
+			}
+
+			pciBusDir := filepath.Join(sysRoot, "bus", "pci", "devices")
+			if err := os.MkdirAll(pciBusDir, 0o755); err != nil {
+				t.Fatalf("mkdir pci bus dir: %v", err)
+			}
+			if err := os.Symlink("../../../devices/pci0000:ee/0000:ee:00.0", filepath.Join(pciBusDir, "0000:ee:00.0")); err != nil {
+				t.Fatalf("symlink pci device: %v", err)
+			}
+
+			for n := range tc.numaNodes {
+				nodeDir := fmt.Sprintf("devices/system/node/node%d", n)
+				if err := os.MkdirAll(filepath.Join(sysRoot, nodeDir, "hugepages"), 0o755); err != nil {
+					t.Fatalf("mkdir hugepages: %v", err)
+				}
+				writeTestSysfsFile(t, sysRoot, nodeDir+"/meminfo", fmt.Sprintf("Node %d MemTotal: 1024 kB\n", n))
+				writeTestSysfsFile(t, sysRoot, nodeDir+"/distance", "10 20\n")
+			}
+			writeTestSysfsFile(t, root, "proc/meminfo", "MemTotal: 2048 kB\nMemFree: 1024 kB\nHugepagesize: 2048 kB\nHugetlb: 0 kB\n")
+
+			t.Setenv("GHW_CHROOT", root)
+			t.Setenv("PCIDB_PATH", pciIDsPath)
+
+			wantInfo, err := ghw.PCI(ghw.WithDisableTools())
+			if err != nil {
+				t.Fatalf("baseline ghw.PCI() error = %v", err)
+			}
+			gotInfo, err := scanPCI()
+			if err != nil {
+				t.Fatalf("scanPCI() error = %v", err)
+			}
+
+			if len(gotInfo.Devices) != len(wantInfo.Devices) || len(gotInfo.Devices) != 1 {
+				t.Fatalf("len(Devices) got=%d want=%d (expected 1)", len(gotInfo.Devices), len(wantInfo.Devices))
+			}
+
+			got, want := gotInfo.Devices[0], wantInfo.Devices[0]
+			if got.Address != want.Address ||
+				got.Driver != want.Driver ||
+				got.Class.ID != want.Class.ID ||
+				got.Vendor.Name != want.Vendor.Name ||
+				got.Product.Name != want.Product.Name ||
+				got.Subsystem.ID != want.Subsystem.ID {
+				t.Fatalf("scanPCI() device = %+v, want %+v", got, want)
+			}
+			if tc.wantNode == nil {
+				if got.Node != nil || want.Node != nil {
+					t.Fatalf("Node got=%+v want=%+v, expected both nil", got.Node, want.Node)
+				}
+			} else {
+				if got.Node == nil || want.Node == nil || got.Node.ID != *tc.wantNode || got.Node.ID != want.Node.ID {
+					t.Fatalf("Node got=%+v want=%+v, expected ID %d", got.Node, want.Node, *tc.wantNode)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkScanPCI(b *testing.B) {
+	if _, exists := os.LookupEnv("PCIDB_PATH"); !exists {
+		if err := dranetpcidb.Setup(); err != nil {
+			b.Fatalf("pcidb.Setup: %v", err)
+		}
+		extractedPath := os.Getenv("PCIDB_PATH")
+		b.Cleanup(func() {
+			_ = os.RemoveAll(filepath.Dir(extractedPath))
+			_ = os.Unsetenv("PCIDB_PATH")
+		})
+	}
+
+	b.Run("Baseline_ghw_PCI", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ghw.PCI(ghw.WithDisableTools()); err != nil {
+				b.Fatalf("ghw.PCI: %v", err)
+			}
+		}
+	})
+
+	b.Run("CachedPCIDB_WithTopology", func(b *testing.B) {
+		if _, err := dranetpcidb.Get(); err != nil {
+			b.Fatalf("pcidb.Get: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			pciDB, err := dranetpcidb.Get()
+			if err != nil {
+				b.Fatalf("pcidb.Get: %v", err)
+			}
+			if _, err := ghw.PCI(ghw.WithDisableTools(), ghw.WithPCIDB(pciDB)); err != nil {
+				b.Fatalf("ghw.PCI: %v", err)
+			}
+		}
+	})
+
+	b.Run("TopologyNew_Only", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ghw.Topology(); err != nil {
+				b.Fatalf("ghw.Topology: %v", err)
+			}
+		}
+	})
+
+	b.Run("ScanPCI_CachedPCIDB_LightweightNUMA", func(b *testing.B) {
+		if _, err := dranetpcidb.Get(); err != nil {
+			b.Fatalf("pcidb.Get: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := scanPCI(); err != nil {
+				b.Fatalf("scanPCI: %v", err)
+			}
+		}
 	})
 }

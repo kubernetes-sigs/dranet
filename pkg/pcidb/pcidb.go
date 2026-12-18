@@ -20,13 +20,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
+	jaypipespcidb "github.com/jaypipes/pcidb"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/dranet/third_party"
 )
 
 var (
 	pcidb = third_party.PCIDBGZ
+
+	cacheMu    sync.RWMutex
+	cachedPath string
+	cachedDB   *jaypipespcidb.PCIDB
 )
 
 func Setup() error {
@@ -54,4 +60,39 @@ func Setup() error {
 	}
 	klog.Infof("Successfuly set value of PCIDB_PATH=%q", filePath)
 	return nil
+}
+
+// Get returns a cached parsed PCI ID database for the current PCIDB_PATH.
+// The database is reloaded automatically if PCIDB_PATH changes. Callers must
+// treat the returned PCIDB as read-only.
+func Get() (*jaypipespcidb.PCIDB, error) {
+	path := os.Getenv("PCIDB_PATH")
+
+	cacheMu.RLock()
+	if cachedDB != nil && cachedPath == path {
+		db := cachedDB
+		cacheMu.RUnlock()
+		return db, nil
+	}
+	cacheMu.RUnlock()
+
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+
+	path = os.Getenv("PCIDB_PATH")
+	if cachedDB != nil && cachedPath == path {
+		return cachedDB, nil
+	}
+
+	var opts []*jaypipespcidb.WithOption
+	if path != "" {
+		opts = append(opts, jaypipespcidb.WithPath(path))
+	}
+	db, err := jaypipespcidb.New(opts...)
+	if err != nil {
+		return nil, err
+	}
+	cachedPath = path
+	cachedDB = db
+	return db, nil
 }
