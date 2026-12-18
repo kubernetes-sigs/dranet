@@ -72,6 +72,14 @@ type DeviceConfig struct {
 	// RDMADevice holds RDMA-specific configurations if the network device
 	// has associated RDMA capabilities.
 	RDMADevice RDMAConfig `json:"rdmaDevice,omitempty"`
+
+	// Metadata holds the claim request identity needed to write KEP-5304
+	// device metadata files in RunPodSandbox and bind-mount them in
+	// CreateContainer.
+	Metadata *DeviceMetadata `json:"metadata,omitempty"`
+
+	// VFIO is set when the device was given to the Pod through VFIO.
+	VFIO *VFIOState `json:"vfio,omitempty"`
 }
 
 // NetworkInterfaceState is the driver-recorded runtime counterpart of an
@@ -142,6 +150,8 @@ type Checkpointer interface {
 	Store(podUID types.UID, deviceName string, config DeviceConfig) error
 	// DeletePod removes all persisted state for the given pod.
 	DeletePod(podUID types.UID) error
+	// DeleteDevice removes the persisted config of one device of the pod.
+	DeleteDevice(podUID types.UID, deviceName string) error
 	// Close releases any resources held by the checkpointer.
 	Close() error
 }
@@ -347,32 +357,67 @@ func (s *PodConfigStore) SetPodNetNs(podUID types.UID, netns string) {
 	s.configs[podUID] = podCfg
 }
 
-// DeleteClaim removes all configurations and allocated IPs associated with a given
-// claim and returns the list of Pod UIDs that were associated with it.
+// DeleteClaim removes the configurations of the devices allocated through the
+// given claim and returns the UIDs of the Pods that had any. A Pod keeps the
+// devices of its other claims until those claims are unprepared, and is
+// removed once it has no devices left.
 // Like DeletePod, checkpoint failures do not prevent in-memory cleanup.
 // See DeletePod for rationale on this intentional asymmetry with SetDeviceConfig.
 func (s *PodConfigStore) DeleteClaim(claim types.NamespacedName) []types.UID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	podsToDelete := []types.UID{}
+	pods := []types.UID{}
 	for uid, podConfig := range s.configs {
-		for _, config := range podConfig.DeviceConfigs {
+		matched := false
+		for deviceName, config := range podConfig.DeviceConfigs {
 			if config.Claim == claim {
-				podsToDelete = append(podsToDelete, uid)
-				break // Found a match for this pod, no need to check other devices for the same pod
+				matched = true
+				s.deleteDeviceLocked(uid, deviceName)
 			}
 		}
+		if matched {
+			pods = append(pods, uid)
+		}
 	}
+	return pods
+}
 
-	for _, uid := range podsToDelete {
-		if s.checkpointer != nil {
-			if err := s.checkpointer.DeletePod(uid); err != nil {
-				klog.Errorf("failed to delete checkpoint for pod %s: %v", uid, err)
-			}
-		}
-		delete(s.configs, uid)
+// DeleteDeviceConfig removes the configuration of one device of the Pod, and
+// the Pod with its last device.
+func (s *PodConfigStore) DeleteDeviceConfig(podUID types.UID, deviceName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteDeviceLocked(podUID, deviceName)
+}
+
+// IsPersistent reports whether the store is backed by a checkpoint that
+// survives restarts of DRANET.
+func (s *PodConfigStore) IsPersistent() bool {
+	return s.checkpointer != nil
+}
+
+// deleteDeviceLocked removes the configuration of one device of the Pod, and
+// the Pod with its last device. The caller holds s.mu.
+func (s *PodConfigStore) deleteDeviceLocked(podUID types.UID, deviceName string) {
+	podConfig, ok := s.configs[podUID]
+	if !ok {
+		return
 	}
-	return podsToDelete
+	if s.checkpointer != nil {
+		if err := s.checkpointer.DeleteDevice(podUID, deviceName); err != nil {
+			klog.Errorf("failed to delete checkpoint for pod %s device %s: %v", podUID, deviceName, err)
+		}
+	}
+	delete(podConfig.DeviceConfigs, deviceName)
+	if len(podConfig.DeviceConfigs) > 0 {
+		return
+	}
+	if s.checkpointer != nil {
+		if err := s.checkpointer.DeletePod(podUID); err != nil {
+			klog.Errorf("failed to delete checkpoint for pod %s: %v", podUID, err)
+		}
+	}
+	delete(s.configs, podUID)
 }
 
 // GetAllocatedDeviceSnapshots returns all devices currently allocated to active pods

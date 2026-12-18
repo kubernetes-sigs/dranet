@@ -587,6 +587,17 @@ var nestedZeroOverrideFields = []string{
 	"VRF.Table",
 }
 
+// TestMergeKeepsVFIO covers VFIO, in which the reflection tests find no leaf
+// because VFIOConfig has no fields.
+func TestMergeKeepsVFIO(t *testing.T) {
+	if merged := MergeNetworkConfig(&NetworkConfig{VFIO: &VFIOConfig{}}, &NetworkConfig{}); merged.VFIO == nil {
+		t.Errorf("merged VFIO = nil, want the user's vfio block")
+	}
+	if merged := MergeNetworkConfig(&NetworkConfig{}, &NetworkConfig{}); merged.VFIO != nil {
+		t.Errorf("merged VFIO = %v, want nil when neither side sets it", merged.VFIO)
+	}
+}
+
 func TestMergeFieldListsCoverMutableFields(t *testing.T) {
 	expectedDeepCopies := []string{
 		"Interface.Addresses",
@@ -597,6 +608,7 @@ func TestMergeFieldListsCoverMutableFields(t *testing.T) {
 		"Ethtool",
 		"Ethtool.Features",
 		"Ethtool.PrivateFlags",
+		"VFIO",
 	}
 	for _, name := range deepCopyInterfacePointerFields {
 		expectedDeepCopies = append(expectedDeepCopies, "Interface."+name)
