@@ -374,6 +374,11 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		return fmt.Errorf("failed to get netlink to interface %s: %v", ifName, err)
 	}
 	deviceCfg.NetworkInterfaceConfigInHost.Interface.Name = ifName
+	// Record the host values of the settings the claim changes on a moved
+	// device, so they are restored when the device returns to the host.
+	if !deviceCfg.NetworkInterfaceConfigInPod.Interface.IsSubinterface() {
+		recordHostLinkAttrs(&deviceCfg.NetworkInterfaceConfigInHost.Interface, deviceCfg.NetworkInterfaceConfigInPod.Interface, link)
+	}
 
 	if deviceCfg.NetworkInterfaceConfigInPod.Interface.Name == "" {
 		// If the interface name was not explicitly overridden, use the same

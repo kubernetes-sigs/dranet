@@ -275,7 +275,7 @@ func attachNetdevToNS(ctx context.Context, ns, deviceName string, config DeviceC
 
 	// Configure the moved device (ethtool, vrf, routes, neighbors, rules)
 	if err := configureNetdevInNS(ctx, ns, deviceName, config, networkData.InterfaceName, resourceClaimStatusDevice); err != nil {
-		if detachErr := nsDetachNetdev(ns, networkData.InterfaceName, ifName); detachErr != nil {
+		if detachErr := nsDetachNetdev(ns, networkData.InterfaceName, config.NetworkInterfaceConfigInHost.Interface); detachErr != nil {
 			return errors.Join(err, fmt.Errorf("failed to return network device %s after a configuration failure: %w", deviceName, detachErr))
 		}
 		return err
@@ -467,7 +467,7 @@ func (np *NetworkDriver) stopPodSandbox(ctx context.Context, pod *api.PodSandbox
 					logger.Error(err, "Failed to delete subinterface", "subInterface", subIfName, "device", deviceName)
 				}
 			} else {
-				if err := nsDetachNetdev(ns, ifName, config.NetworkInterfaceConfigInHost.Interface.Name); err != nil {
+				if err := nsDetachNetdev(ns, ifName, config.NetworkInterfaceConfigInHost.Interface); err != nil {
 					logger.Error(err, "Failed to return network device", "device", deviceName)
 				} else {
 					netdevDetached = true
