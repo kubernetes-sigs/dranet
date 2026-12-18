@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -278,7 +279,7 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		// Check there is a config associated to this device
 		if config.Opaque == nil ||
 			config.Opaque.Driver != np.driverName ||
-			len(config.Requests) > 0 && !slices.Contains(config.Requests, requestName) {
+			!configAppliesToRequest(config, requestName) {
 			continue
 		}
 		// Check if there is a custom configuration
@@ -341,7 +342,7 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		for _, config := range claim.Status.Allocation.Devices.Config {
 			if config.Opaque == nil ||
 				config.Opaque.Driver != np.driverName ||
-				len(config.Requests) > 0 && !slices.Contains(config.Requests, requestName) {
+				!configAppliesToRequest(config, requestName) {
 				continue
 			}
 			if errs := apis.ValidateRDMAOnlyConfig(&config.Opaque.Parameters); len(errs) > 0 {
@@ -807,6 +808,16 @@ func clearStaleRouteSources(routes []apis.RouteConfig, addresses []string) {
 // getDeviceNetworkConfig merges the user configuration with the cloud provider configuration and resolves the dynamic profile.
 // User configuration always takes precedence in case of conflicts.
 // The merged result is defaulted and validated before it is returned.
+// configAppliesToRequest reports whether a claim config applies to the device
+// allocated for request. With prioritized lists (firstAvailable) the allocation
+// result names the chosen subrequest as <request>/<subrequest>, and a config
+// that names only the main request applies to all of its subrequests.
+func configAppliesToRequest(config resourceapi.DeviceAllocationConfiguration, request string) bool {
+	return len(config.Requests) == 0 ||
+		slices.Contains(config.Requests, request) ||
+		slices.Contains(config.Requests, resourceclaim.BaseRequestRef(request))
+}
+
 func (np *NetworkDriver) getDeviceNetworkConfig(device string, claim *resourceapi.ResourceClaim, userConf *apis.NetworkConfig) (*apis.NetworkConfig, error) {
 	cloudConf, ok := np.netdb.GetDeviceConfig(device)
 	if ok && cloudConf != nil {
