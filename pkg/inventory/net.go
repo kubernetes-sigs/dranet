@@ -17,6 +17,7 @@ limitations under the License.
 package inventory
 
 import (
+	"errors"
 	"math"
 
 	"github.com/cilium/ebpf"
@@ -244,12 +245,20 @@ func resolveParentPCIAddress(link netlink.Link, linksByIndex map[int]netlink.Lin
 	return ""
 }
 
-func getTcFilters(link netlink.Link) ([]string, bool) {
+func getTcFilters(nlHandle *nlwrap.Handle, link netlink.Link) ([]string, bool) {
 	isTcEBPF := false
 	filterNames := sets.Set[string]{}
 	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
-		filters, err := nlwrap.FilterList(link, parent)
-		if err == nil {
+		var (
+			filters []netlink.Filter
+			err     error
+		)
+		if nlHandle != nil {
+			filters, err = nlHandle.FilterList(link, parent)
+		} else {
+			filters, err = nlwrap.FilterList(link, parent)
+		}
+		if err == nil || errors.Is(err, netlink.ErrDumpInterrupted) {
 			for _, f := range filters {
 				if bpffFilter, ok := f.(*netlink.BpfFilter); ok {
 					isTcEBPF = true
@@ -259,6 +268,20 @@ func getTcFilters(link netlink.Link) ([]string, bool) {
 		}
 	}
 	return filterNames.UnsortedList(), isTcEBPF
+}
+
+func tcxProgramName(id ebpf.ProgramID) (string, bool) {
+	prog, err := ebpf.NewProgramFromID(id)
+	if err != nil {
+		return "", false
+	}
+	defer prog.Close()
+
+	pi, err := prog.Info()
+	if err != nil {
+		return "", false
+	}
+	return pi.Name, true
 }
 
 // see https://github.com/cilium/ebpf/issues/1117
@@ -276,17 +299,9 @@ func getTcxFilters(device netlink.Link) ([]string, bool) {
 
 		isTcxEBPF = true
 		for _, p := range result.Programs {
-			prog, err := ebpf.NewProgramFromID(p.ID)
-			if err != nil {
-				continue
+			if name, ok := tcxProgramName(p.ID); ok {
+				programNames.Insert(name)
 			}
-			defer prog.Close()
-
-			pi, err := prog.Info()
-			if err != nil {
-				continue
-			}
-			programNames.Insert(pi.Name)
 		}
 	}
 	return programNames.UnsortedList(), isTcxEBPF
