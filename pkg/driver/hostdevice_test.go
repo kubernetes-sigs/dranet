@@ -539,3 +539,145 @@ func test_nsDetachNetdevFromNSUsesOpenNamespace_Namespaced(t *testing.T) {
 		t.Error("network device was not brought up after detach")
 	}
 }
+
+// newVethForAttach creates an up veth in the host namespace and a named Pod
+// namespace, and returns the host side name. veth devices accept an MTU up to
+// 65535, so a larger MTU makes the kernel reject the move request after the
+// device changed namespace.
+func newVethForAttach(t *testing.T) (*ipvlanTestEnv, string) {
+	t.Helper()
+	origns, err := netns.Get()
+	if err != nil {
+		t.Fatalf("unexpected error trying to get namespace: %v", err)
+	}
+	t.Cleanup(func() { origns.Close() })
+
+	rndString := make([]byte, 4)
+	if _, err := rand.Read(rndString); err != nil {
+		t.Fatalf("fail to generate random name: %v", err)
+	}
+	nsName := fmt.Sprintf("ns%x", rndString)
+	runtime.LockOSThread()
+	testNS, err := netns.NewNamed(nsName)
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("Failed to create network namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		testNS.Close()
+		_ = netns.DeleteNamed(nsName)
+	})
+	setErr := netns.Set(origns)
+	runtime.UnlockOSThread()
+	if setErr != nil {
+		t.Fatalf("failed to switch back to the host namespace: %v", setErr)
+	}
+
+	name := fmt.Sprintf("tveth-%x", rndString)
+	la := netlink.NewLinkAttrs()
+	la.Name = name
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: la, PeerName: name + "p"}); err != nil {
+		t.Fatalf("failed to add veth %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		if link, err := nlwrap.LinkByName(name); err == nil {
+			_ = netlink.LinkDel(link)
+		}
+	})
+	link, err := nlwrap.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatalf("failed to set up %s: %v", name, err)
+	}
+	return &ipvlanTestEnv{origns: origns, testNS: testNS, nsPath: path.Join("/run/netns", nsName), parent: name}, name
+}
+
+func assertReturnedToHost(t *testing.T, name string) {
+	t.Helper()
+	returnedDev, err := nlwrap.LinkByName(name)
+	if err != nil {
+		t.Fatalf("network device was not returned to the host after the failed move: %v", err)
+	}
+	if returnedDev.Attrs().Flags&net.FlagUp == 0 {
+		t.Error("network device was not brought up after the failed move")
+	}
+}
+
+// The kernel moves the device into the Pod namespace before it applies the
+// rest of the request, so a request that fails late leaves the device in the
+// Pod. The device must go back to the host under its name and come back up.
+func Test_nsAttachNetdevReturnsDeviceOnFailedMove(t *testing.T) {
+	userns.Run(t, test_nsAttachNetdevReturnsDeviceOnFailedMove_Namespaced, syscall.CLONE_NEWNET, syscall.CLONE_NEWNS)
+}
+
+func test_nsAttachNetdevReturnsDeviceOnFailedMove_Namespaced(t *testing.T) {
+	t.Run("mtu above the device maximum", func(t *testing.T) {
+		env, name := newVethForAttach(t)
+		config := apis.InterfaceConfig{Name: "dranet0", MTU: ptr.To[int32](70000)}
+		if _, err := nsAttachNetdev(name, env.nsPath, config); err == nil || !strings.Contains(err.Error(), "failed to move interface") {
+			t.Fatalf("nsAttachNetdev() error = %v, want a move error", err)
+		}
+		assertLinksExactly(t, env, "lo")
+		assertReturnedToHost(t, name)
+	})
+
+	t.Run("mtu above the device maximum with a new hardware address", func(t *testing.T) {
+		env, name := newVethForAttach(t)
+		config := apis.InterfaceConfig{Name: "dranet0", MTU: ptr.To[int32](70000), HardwareAddr: ptr.To("02:00:00:00:00:42")}
+		if _, err := nsAttachNetdev(name, env.nsPath, config); err == nil || !strings.Contains(err.Error(), "failed to move interface") {
+			t.Fatalf("nsAttachNetdev() error = %v, want a move error", err)
+		}
+		assertLinksExactly(t, env, "lo")
+		assertReturnedToHost(t, name)
+	})
+
+	t.Run("name taken in the Pod namespace", func(t *testing.T) {
+		env, name := newVethForAttach(t)
+		nhNs, err := nlwrap.NewHandleAt(env.testNS)
+		if err != nil {
+			t.Fatalf("fail to open netlink handle: %v", err)
+		}
+		defer nhNs.Close()
+		la := netlink.NewLinkAttrs()
+		la.Name = "dranet0"
+		if err := nhNs.LinkAdd(&netlink.Veth{LinkAttrs: la, PeerName: "dranet0p"}); err != nil {
+			t.Fatalf("failed to add dranet0 in the Pod namespace: %v", err)
+		}
+		podLink, err := nhNs.LinkByName("dranet0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		config := apis.InterfaceConfig{Name: "dranet0"}
+		if _, err := nsAttachNetdev(name, env.nsPath, config); err == nil || !strings.Contains(err.Error(), "failed to move interface") {
+			t.Fatalf("nsAttachNetdev() error = %v, want a move error", err)
+		}
+
+		// The Pod keeps its own interfaces and only those.
+		assertLinksExactly(t, env, "lo", "dranet0", "dranet0p")
+		if after, err := nhNs.LinkByName("dranet0"); err != nil || after.Attrs().Index != podLink.Attrs().Index {
+			t.Errorf("the Pod interface dranet0 changed after the failed move: %v", err)
+		}
+		assertReturnedToHost(t, name)
+	})
+
+	t.Run("missing namespace", func(t *testing.T) {
+		env, name := newVethForAttach(t)
+		before, err := nlwrap.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nsAttachNetdev(name, env.nsPath+"-missing", apis.InterfaceConfig{}); err == nil {
+			t.Fatal("nsAttachNetdev() succeeded with a missing namespace")
+		}
+		after, err := nlwrap.LinkByName(name)
+		if err != nil {
+			t.Fatalf("host device is gone: %v", err)
+		}
+		if after.Attrs().Flags != before.Attrs().Flags {
+			t.Errorf("host device flags changed from %v to %v", before.Attrs().Flags, after.Attrs().Flags)
+		}
+	})
+}
