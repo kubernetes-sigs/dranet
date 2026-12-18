@@ -1044,3 +1044,51 @@ EOF
   assert_success
   assert_output --partial "sending ACK"
 }
+
+@test "KEP-5304 device metadata is mounted read-only and cleaned up" {
+  docker exec "$CLUSTER_NAME"-worker bash -c "ip link add dummy0 type dummy"
+  docker exec "$CLUSTER_NAME"-worker bash -c "ip link set up dev dummy0"
+
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/deviceclass.yaml
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim.yaml
+  wait_for_ready_pods app=pod 30s
+
+  local CLAIM_META_PATH="/var/run/kubernetes.io/dra-device-attributes/resourceclaims/dummy-interface-static-ip/req-dummy/dra.net-metadata.json"
+  run kubectl exec pod1 -- cat "$CLAIM_META_PATH"
+  assert_success
+  assert_output --partial '"apiVersion": "metadata.resource.k8s.io/v1beta1"'
+  assert_output --partial '"apiVersion": "metadata.resource.k8s.io/v1alpha1"'
+  assert_output --partial '"interfaceName": "eth99"'
+  assert_output --partial '169.254.169.13/24'
+
+  # Metadata file must be mounted read-only inside the container.
+  run kubectl exec pod1 -- sh -c "echo test >> $CLAIM_META_PATH"
+  assert_failure
+
+  # Host metadata directory must be cleaned up after pod deletion and unprepare.
+  kubectl delete -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim.yaml --wait=true
+  local cleaned=false
+  for _ in $(seq 1 15); do
+    if ! docker exec "$CLUSTER_NAME"-worker test -e /var/lib/kubelet/plugins/dra.net/dra-device-metadata/default_dummy-interface-static-ip; then
+      cleaned=true
+      break
+    fi
+    sleep 1
+  done
+  [ "$cleaned" = "true" ]
+
+  # Verify ResourceClaimTemplate metadata path layout as well.
+  docker exec "$CLUSTER_NAME"-worker2 bash -c "ip link add dummy0 type dummy"
+  docker exec "$CLUSTER_NAME"-worker2 bash -c "ip addr add 169.254.169.14/32 dev dummy0"
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaimtemplate.yaml
+  wait_for_ready_pods app=MyApp 30s
+
+  local POD_NAME
+  POD_NAME=$(kubectl get pods -l app=MyApp -o name)
+  local TPL_META_PATH="/var/run/kubernetes.io/dra-device-attributes/resourceclaimtemplates/phy-interfaces/phy-interfaces-template/dra.net-metadata.json"
+  run kubectl exec "$POD_NAME" -- cat "$TPL_META_PATH"
+  assert_success
+  assert_output --partial '"podClaimName": "phy-interfaces"'
+  assert_output --partial '"interfaceName": "dummy0"'
+  assert_output --partial '169.254.169.14/32'
+}
