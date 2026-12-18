@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://www.apache.org/licenses/LICENSE-2.0
+    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -54,6 +54,11 @@ func unpinBPFPrograms(ifName string) error {
 			klog.V(4).Infof("error getting link %s: %v", pinPath, err)
 			return nil
 		}
+		defer func() {
+			if err := l.Close(); err != nil {
+				klog.V(4).Infof("error closing bpf link %s: %v", pinPath, err)
+			}
+		}()
 
 		linkInfo, err := l.Info()
 		if err != nil {
@@ -92,7 +97,6 @@ func unpinBPFPrograms(ifName string) error {
 		}
 		return nil
 	})
-
 }
 
 // detachEBPFPrograms detaches all eBPF programs (TC and TCX) from a given network interface.
@@ -169,12 +173,20 @@ func detachEBPFPrograms(containerNsPAth string, ifName string) error {
 	return errors.Join(errs...)
 }
 
-func tryDetach(id ebpf.ProgramID, deviceIdx int, attach ebpf.AttachType) error {
+func tryDetach(id ebpf.ProgramID, deviceIdx int, attach ebpf.AttachType) (retErr error) {
 	prog, err := ebpf.NewProgramFromID(id)
 	if err != nil {
 		klog.V(2).Infof("failed to get eBPF program with ID %d: %v", id, err)
 		return err
 	}
+	defer func() {
+		if err := prog.Close(); err != nil {
+			klog.Infof("failed to close eBPF program %s: %v", prog.String(), err)
+			if retErr == nil {
+				retErr = err
+			}
+		}
+	}()
 
 	if err := prog.Unpin(); err != nil {
 		klog.Infof("failed to unpin eBPF program %s: %v", prog.String(), err)
@@ -190,10 +202,5 @@ func tryDetach(id ebpf.ProgramID, deviceIdx int, attach ebpf.AttachType) error {
 		klog.V(2).Infof("failed to detach eBPF program with ID %d: %v", id, err)
 	}
 
-	err = prog.Close()
-	if err != nil {
-		klog.Infof("failed to close eBPF program %s: %v", prog.String(), err)
-		return err
-	}
 	return nil
 }
