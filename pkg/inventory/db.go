@@ -461,34 +461,43 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 			continue
 		}
 
-		pciAddr, err := pciAddressForNetInterface(ifName)
-		if err == nil {
+		sysfsPath := realpath(ifName, sysnetPath)
+		isVirt := isVirtualPath(sysfsPath)
+
+		var (
+			pciAddr *pciAddress
+			pciErr  error
+		)
+		if !isVirt {
+			pciAddr, pciErr = pciAddressForNetInterfacePath(ifName, sysfsPath)
+		}
+
+		if !isVirt && pciErr == nil {
 			// It's a PCI device.
 
 			normalizedAddress := names.NormalizePCIAddress(pciAddr.String())
-			var exists bool
 			device, exists := pciDeviceMap[normalizedAddress]
 			if !exists {
 				// We don't expect this to happen.
 				klog.Errorf("Network interface %s has PCI address %q, but it was not found in initial PCI scan.", ifName, pciAddr)
 				continue
 			}
-			addLinkAttributes(&device.Device, link)
+			addLinkAttributesWithVirtual(&device.Device, link, false)
 		} else {
 			// Not a PCI device.
 
-			if !isVirtual(ifName, sysnetPath) {
+			if !isVirt {
 				// If we failed to identify the PCI address of the network
 				// interface and the network interface is also not a virtual
 				// device, use a best-effort strategy where the network
 				// interface is assumed to be virtual.
-				klog.Warningf("PCI address not found for non-virtual interface %s, proceeding as if it were virtual. Error: %v", ifName, err)
+				klog.Warningf("PCI address not found for non-virtual interface %s, proceeding as if it were virtual. Error: %v", ifName, pciErr)
 			}
 			newDevice := &resourceapi.Device{
 				Name:       names.NormalizeInterfaceName(ifName),
 				Attributes: make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute),
 			}
-			addLinkAttributes(newDevice, link)
+			addLinkAttributesWithVirtual(newDevice, link, isVirt)
 			otherDevices = append(otherDevices, hostDevice{
 				Device:           *newDevice,
 				parentPCIAddress: resolveParentPCIAddress(link, linksByIndex, pciAddressForNetInterface),
@@ -531,6 +540,10 @@ func buildIPList(ips []string, maxBytes int) (string, int) {
 }
 
 func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
+	addLinkAttributesWithVirtual(device, link, isVirtual(link.Attrs().Name, sysnetPath))
+}
+
+func addLinkAttributesWithVirtual(device *resourceapi.Device, link netlink.Link, isVirt bool) {
 	ifName := link.Attrs().Name
 	device.Attributes[apis.AttrInterfaceName] = resourceapi.DeviceAttribute{StringValue: &ifName}
 	device.Attributes[apis.AttrMac] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().HardwareAddr.String())}
@@ -602,23 +615,18 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 	}
 	device.Attributes[apis.AttrEBPF] = resourceapi.DeviceAttribute{BoolValue: &isEbpf}
 
-	isSRIOV := sriovTotalVFs(ifName) > 0
+	isSRIOV := !isVirt && sriovTotalVFs(ifName) > 0
 	device.Attributes[apis.AttrSRIOV] = resourceapi.DeviceAttribute{BoolValue: &isSRIOV}
 	if isSRIOV {
 		vfs := int64(sriovNumVFs(ifName))
 		device.Attributes[apis.AttrSRIOVVfs] = resourceapi.DeviceAttribute{IntValue: &vfs}
 	}
 
-	isSriovVirtualFunction := isSriovVf(ifName, sysnetPath)
-	if isSriovVirtualFunction {
-		device.Attributes[apis.AttrIsSriovVf] = resourceapi.DeviceAttribute{BoolValue: &isSriovVirtualFunction}
+	if !isVirt && isSriovVf(ifName, sysnetPath) {
+		device.Attributes[apis.AttrIsSriovVf] = resourceapi.DeviceAttribute{BoolValue: ptr.To(true)}
 	}
 
-	if isVirtual(ifName, sysnetPath) {
-		device.Attributes[apis.AttrVirtual] = resourceapi.DeviceAttribute{BoolValue: ptr.To(true)}
-	} else {
-		device.Attributes[apis.AttrVirtual] = resourceapi.DeviceAttribute{BoolValue: ptr.To(false)}
-	}
+	device.Attributes[apis.AttrVirtual] = resourceapi.DeviceAttribute{BoolValue: ptr.To(isVirt)}
 }
 
 func (db *DB) addRDMAAttributes(devices []hostDevice) []hostDevice {
