@@ -62,6 +62,11 @@ extraVolumeMounts: []
 #    mountPath: /etc/host-config
 #    readOnly: true
 
+# priorityClassName of the DaemonSet pods: system-node-critical keeps DRANET
+# running under node pressure and stops it after the pods it serves on a
+# graceful node shutdown. Empty: the cluster's default priority.
+priorityClassName: system-node-critical
+
 nodeSelector: {}
 
 affinity: {}

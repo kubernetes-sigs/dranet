@@ -229,6 +229,9 @@
         "required": ["name", "mountPath"]
       }
     },
+    "priorityClassName": {
+      "type": "string"
+    },
     "nodeSelector": {
       "type": "object"
     },
