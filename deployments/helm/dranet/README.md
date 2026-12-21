@@ -30,6 +30,7 @@ The following table lists the configurable parameters and their default values:
 | `prometheus.monitor.labels` | Extra labels on the PodMonitor object, e.g. to match a Prometheus instance's `podMonitorSelector` | `{}` |
 | `prometheus.monitor.interval` | Prometheus scrape interval | `30s` |
 | `kubeletRootDir` | Kubelet data directory (its `--root-dir`), used for both the hostPath and mountPath of the plugin/registration sockets | `/var/lib/kubelet` |
+| `priorityClassName` | Priority class of the DaemonSet pods; empty for the cluster's default priority | `system-node-critical` |
 | `nodeSelector` | Node selector for the DaemonSet pods | `{}` |
 | `affinity` | Affinity rules for the DaemonSet pods | `{}` |
 | `tolerations` | Pod tolerations | `[{operator: Exists, effect: NoSchedule}]` |

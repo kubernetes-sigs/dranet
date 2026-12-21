@@ -109,6 +109,7 @@ spec:
       - operator: Exists
         effect: NoSchedule
       serviceAccountName: dranet
+      priorityClassName: system-node-critical
       containers:
       - name: dranet
         args:

@@ -92,6 +92,7 @@ spec:
       - operator: Exists
         effect: NoSchedule
       serviceAccountName: dranet
+      priorityClassName: system-node-critical
       hostPID: true
       initContainers:
       - name: enable-nri
