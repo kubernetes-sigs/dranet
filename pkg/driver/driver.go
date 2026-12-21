@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/inventory"
+	"sigs.k8s.io/dranet/pkg/metrics"
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/containerd/nri/pkg/stub"
@@ -126,6 +127,24 @@ func WithKubeletRootDir(dir string) Option {
 	}
 }
 
+// WithRDMACounterReader sets the RDMA sysfs counter reader used to snapshot
+// baselines when the RDMAMetrics feature gate is enabled.
+func WithRDMACounterReader(reader metrics.CounterReader) Option {
+	return func(o *NetworkDriver) {
+		o.rdmaCounterReader = reader
+	}
+}
+
+// WithRDMAPFCReader sets the ethtool PFC pause duration reader used to snapshot
+// baselines when the RDMAMetrics feature gate is enabled. Sharing one instance
+// with the workload metrics collector preserves cached stat layouts and
+// unsupported-NIC probes across PrepareResourceClaims and scrapes.
+func WithRDMAPFCReader(reader metrics.PFCReader) Option {
+	return func(o *NetworkDriver) {
+		o.rdmaPFCReader = reader
+	}
+}
+
 type NetworkDriver struct {
 	draPlugin     pluginHelper
 	driverName    string
@@ -139,8 +158,11 @@ type NetworkDriver struct {
 	celProgram cel.Program
 
 	// Cache the rdma shared mode state
-	rdmaSharedMode bool
-	podConfigStore *PodConfigStore
+	rdmaSharedMode    bool
+	podConfigStore    *PodConfigStore
+	rdmaCounterReader metrics.CounterReader
+	rdmaPFCReader     metrics.PFCReader
+	sysfsRoot         string
 
 	// republishCh carries the requests to PublishResources to publish again
 	// from the last inventory. See requestRepublish.
@@ -158,6 +180,12 @@ type NetworkDriver struct {
 	// nriConnected is true while the NRI plugin has a connection to the
 	// container runtime. Only runNRI changes it.
 	nriConnected atomic.Bool
+}
+
+// RDMASharedMode reports whether the kernel RDMA subsystem is operating in
+// shared network namespace mode.
+func (np *NetworkDriver) RDMASharedMode() bool {
+	return np.rdmaSharedMode
 }
 
 type Option func(*NetworkDriver)

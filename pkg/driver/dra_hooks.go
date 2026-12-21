@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/dranet/pkg/features"
 	"sigs.k8s.io/dranet/pkg/filter"
 	"sigs.k8s.io/dranet/pkg/inventory"
+	"sigs.k8s.io/dranet/pkg/metrics"
 
 	"github.com/Mellanox/rdmamap"
 	"github.com/vishvananda/netlink"
@@ -356,6 +357,9 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 			return fmt.Errorf("failed to get RDMA device name for IB-only device %s: %v", result.Device, err)
 		}
 		deviceCfg.RDMADevice = buildRDMAConfig(rdmaDevName)
+		if features.DefaultFeatureGate.Enabled(features.RDMAMetrics) {
+			np.populateRDMAMetricsMetadata(claim, podUID, "", "", &deviceCfg)
+		}
 		if err := np.podConfigStore.SetDeviceConfig(podUID, result.Device, deviceCfg); err != nil {
 			return fmt.Errorf("failed to persist device config for pod %s device %s: %v", podUID, result.Device, err)
 		}
@@ -529,6 +533,10 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		}
 		klog.V(2).Infof("RunPodSandbox processing RDMA device: %s", rdmaDev)
 		deviceCfg.RDMADevice = buildRDMAConfig(rdmaDev)
+		if features.DefaultFeatureGate.Enabled(features.RDMAMetrics) {
+			parentIfName := resolveParentLinkName(nlHandle, link)
+			np.populateRDMAMetricsMetadata(claim, podUID, ifName, parentIfName, &deviceCfg)
+		}
 	}
 
 	// Remove the pinned programs before the NRI hooks since it
@@ -981,4 +989,117 @@ func dropLiveAddresses(dev resourceapi.Device, liveAddresses sets.Set[string]) r
 		return dev
 	}
 	return *out
+}
+
+func (np *NetworkDriver) getRDMACounterReader() metrics.CounterReader {
+	if np.rdmaCounterReader != nil {
+		return np.rdmaCounterReader
+	}
+	return metrics.NewSysfsReader(np.sysfsRoot)
+}
+
+func (np *NetworkDriver) getRDMAPFCReader() metrics.PFCReader {
+	if np.rdmaPFCReader != nil {
+		return np.rdmaPFCReader
+	}
+	return metrics.NewEthtoolPFCReader()
+}
+
+func resolveParentLinkName(nlHandle nlwrap.Handle, link netlink.Link) string {
+	if link == nil || nlHandle.Handle == nil {
+		return ""
+	}
+	parentIdx := link.Attrs().ParentIndex
+	if parentIdx <= 0 {
+		return ""
+	}
+	parentLink, err := nlHandle.LinkByIndex(parentIdx)
+	if err != nil || parentLink == nil {
+		return ""
+	}
+	return parentLink.Attrs().Name
+}
+
+func podMetaFromClaim(claim *resourceapi.ResourceClaim, podUID types.UID) *PodWorkloadMeta {
+	if claim == nil {
+		return nil
+	}
+	var podName string
+	for _, ref := range claim.Status.ReservedFor {
+		if ref.UID == podUID {
+			podName = ref.Name
+			break
+		}
+	}
+	if podName == "" && len(claim.Status.ReservedFor) == 1 {
+		podName = claim.Status.ReservedFor[0].Name
+	}
+	if podName == "" && claim.Namespace == "" {
+		return nil
+	}
+	return &PodWorkloadMeta{
+		PodName:      podName,
+		PodNamespace: claim.Namespace,
+	}
+}
+
+// populateRDMAMetricsMetadata resolves physical NIC identity and snapshots the
+// initial hardware RDMA and PFC counters onto deviceCfg. All reads are strictly
+// fail-open so a telemetry error never blocks Pod claim preparation, and all
+// fields are persisted in the single existing SetDeviceConfig BoltDB write.
+func (np *NetworkDriver) populateRDMAMetricsMetadata(
+	claim *resourceapi.ResourceClaim,
+	podUID types.UID,
+	hostIfName string,
+	parentIfName string,
+	deviceCfg *DeviceConfig,
+) {
+	rdmaDev := deviceCfg.RDMADevice.LinkDev
+	if rdmaDev == "" {
+		return
+	}
+
+	deviceCfg.PodMeta = podMetaFromClaim(claim, podUID)
+
+	var snapshotPCI string
+	var shared bool
+	if deviceCfg.DeviceSnapshot != nil {
+		if attr, ok := deviceCfg.DeviceSnapshot.Attributes[apis.AttrPCIAddress]; ok && attr.StringValue != nil {
+			snapshotPCI = *attr.StringValue
+		}
+		if deviceCfg.DeviceSnapshot.AllowMultipleAllocations != nil && *deviceCfg.DeviceSnapshot.AllowMultipleAllocations {
+			shared = true
+		}
+	}
+
+	physIf, pciAddr := metrics.ResolvePhysicalNIC(np.sysfsRoot, hostIfName, rdmaDev, parentIfName, snapshotPCI)
+	// The physical netdev stays on the host for DRANET-managed subinterfaces
+	// and for pre-created virtual subinterfaces (where physIf is the parent).
+	netdevOnHost := deviceCfg.NetworkInterfaceConfigInPod.Interface.IsSubinterface() || (physIf != "" && physIf != hostIfName)
+	deviceCfg.NICMeta = &PhysicalNICMeta{
+		RDMADevice:    rdmaDev,
+		InterfaceName: physIf,
+		PCIAddress:    pciAddr,
+		NetdevOnHost:  netdevOnHost,
+		Shared:        shared,
+	}
+
+	// At PrepareResourceClaims time, neither the RDMA device nor the netdev has
+	// been moved into the Pod network namespace yet, so read from the host ("").
+	raw, err := np.getRDMACounterReader().ReadCounters(rdmaDev, "")
+	if err != nil {
+		klog.Warningf("PrepareResourceClaim: failed to snapshot RDMA baseline for pod %s device %s: %v (continuing fail-open)",
+			podUID, rdmaDev, err)
+		return
+	}
+
+	var pfcUs map[int]uint64
+	if physIf != "" {
+		pfcUs, err = np.getRDMAPFCReader().ReadPFCPauseDurationUs(rdmaDev, physIf, "")
+		if err != nil {
+			klog.Warningf("PrepareResourceClaim: failed to snapshot PFC baseline for pod %s interface %s (%s): %v (continuing fail-open)",
+				podUID, physIf, rdmaDev, err)
+		}
+	}
+	deviceCfg.RDMABaseline = metrics.NewBaselineFromCounters(raw, pfcUs)
 }

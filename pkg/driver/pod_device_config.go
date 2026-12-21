@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/dranet/pkg/apis"
+	"sigs.k8s.io/dranet/pkg/metrics"
 )
 
 // PodConfig holds all the device configurations for a Pod, and can be extended
@@ -41,6 +42,29 @@ type PodConfig struct {
 	// NetNS is the path to the Pod's network namespace as observed by the
 	// container runtime.
 	NetNS string
+
+	// WorkloadName is the logical higher-level workload name (e.g., JobSet,
+	// LeaderWorkerSet, or Job name) extracted from Pod labels via NRI hooks.
+	// Kept in-memory only and rebuilt via Synchronize() on restart.
+	WorkloadName string
+}
+
+// PodWorkloadMeta stores the Pod's identifying metadata resolved at
+// PrepareResourceClaims time for workload metric attribution.
+type PodWorkloadMeta struct {
+	PodName      string `json:"podName"`
+	PodNamespace string `json:"podNamespace"`
+}
+
+// PhysicalNICMeta stores the resolved physical network interface and PCI BDF
+// backing an RDMA device (for example, resolving a virtual IPVLAN child back to
+// its physical parent interface and PCI address).
+type PhysicalNICMeta struct {
+	RDMADevice    string `json:"rdmaDevice"`
+	InterfaceName string `json:"interfaceName,omitempty"`
+	PCIAddress    string `json:"pciAddress,omitempty"`
+	NetdevOnHost  bool   `json:"netdevOnHost,omitempty"`
+	Shared        bool   `json:"shared,omitempty"`
 }
 
 // DeviceConfig holds the set of configurations to be applied for a single
@@ -72,6 +96,16 @@ type DeviceConfig struct {
 	// RDMADevice holds RDMA-specific configurations if the network device
 	// has associated RDMA capabilities.
 	RDMADevice RDMAConfig `json:"rdmaDevice,omitempty"`
+
+	// PodMeta records the Pod's name and namespace when RDMAMetrics is enabled.
+	PodMeta *PodWorkloadMeta `json:"podMeta,omitempty"`
+
+	// NICMeta records the resolved physical NIC metadata when RDMAMetrics is enabled.
+	NICMeta *PhysicalNICMeta `json:"nicMeta,omitempty"`
+
+	// RDMABaseline holds the hardware RDMA counter snapshot taken at claim
+	// preparation time when RDMAMetrics is enabled.
+	RDMABaseline *metrics.RDMABaseline `json:"rdmaBaseline,omitempty"`
 }
 
 // NetworkInterfaceState is the driver-recorded runtime counterpart of an
@@ -327,6 +361,7 @@ func (s *PodConfigStore) GetPodConfig(podUID types.UID) (PodConfig, bool) {
 		DeviceConfigs:   configsCopy,
 		LastNRIActivity: podConfig.LastNRIActivity,
 		NetNS:           podConfig.NetNS,
+		WorkloadName:    podConfig.WorkloadName,
 	}, true
 }
 
@@ -345,6 +380,132 @@ func (s *PodConfigStore) SetPodNetNs(podUID types.UID, netns string) {
 	klog.V(3).Infof("SetPodNetNs: setting NetNS for pod %s to %q", podUID, netns)
 	podCfg.NetNS = netns
 	s.configs[podUID] = podCfg
+}
+
+// SetPodWorkloadName stores the logical workload name for the Pod in memory.
+// Like SetPodNetNs, this performs zero disk writes so NRI hooks stay fast, and
+// is rebuilt from container runtime pod labels on restart via Synchronize().
+func (s *PodConfigStore) SetPodWorkloadName(podUID types.UID, workloadName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	podCfg, ok := s.configs[podUID]
+	if !ok {
+		return
+	}
+	podCfg.WorkloadName = workloadName
+	s.configs[podUID] = podCfg
+}
+
+// Compile-time check that *PodConfigStore satisfies metrics.AllocationSource.
+var _ metrics.AllocationSource = (*PodConfigStore)(nil)
+
+// GetAllocatedRDMADevices returns a point-in-time snapshot of all RDMA devices
+// currently allocated to Pods. It performs an in-memory copy under RLock with
+// zero hardware or disk I/O.
+func (s *PodConfigStore) GetAllocatedRDMADevices() []metrics.AllocatedRDMADevice {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out []metrics.AllocatedRDMADevice
+	for podUID, podCfg := range s.configs {
+		for devName, devCfg := range podCfg.DeviceConfigs {
+			rdmaDev := devCfg.RDMADevice.LinkDev
+			if rdmaDev == "" && devCfg.NICMeta != nil {
+				rdmaDev = devCfg.NICMeta.RDMADevice
+			}
+			if rdmaDev == "" {
+				continue
+			}
+
+			var podName, podNamespace string
+			if devCfg.PodMeta != nil {
+				podName = devCfg.PodMeta.PodName
+				podNamespace = devCfg.PodMeta.PodNamespace
+			} else {
+				podNamespace = devCfg.Claim.Namespace
+			}
+
+			ifName := devCfg.NetworkInterfaceConfigInHost.Interface.Name
+			podIfName := devCfg.NetworkInterfaceConfigInPod.Interface.Name
+			var pciAddr string
+			var netdevOnHost, shared bool
+			if devCfg.NICMeta != nil {
+				if devCfg.NICMeta.InterfaceName != "" {
+					ifName = devCfg.NICMeta.InterfaceName
+				}
+				pciAddr = devCfg.NICMeta.PCIAddress
+				netdevOnHost = devCfg.NICMeta.NetdevOnHost
+				shared = devCfg.NICMeta.Shared
+			} else {
+				netdevOnHost = devCfg.NetworkInterfaceConfigInPod.Interface.IsSubinterface()
+				if devCfg.DeviceSnapshot != nil {
+					if attr, ok := devCfg.DeviceSnapshot.Attributes[apis.AttrPCIAddress]; ok && attr.StringValue != nil {
+						pciAddr = *attr.StringValue
+					}
+					if devCfg.DeviceSnapshot.AllowMultipleAllocations != nil && *devCfg.DeviceSnapshot.AllowMultipleAllocations {
+						shared = true
+					}
+				}
+			}
+
+			out = append(out, metrics.AllocatedRDMADevice{
+				PodUID:           podUID,
+				PodName:          podName,
+				PodNamespace:     podNamespace,
+				WorkloadName:     podCfg.WorkloadName,
+				PodNetNS:         podCfg.NetNS,
+				DeviceName:       devName,
+				RDMADevice:       rdmaDev,
+				InterfaceName:    ifName,
+				PodInterfaceName: podIfName,
+				PCIAddress:       pciAddr,
+				NetdevOnHost:     netdevOnHost,
+				Shared:           shared,
+				Baseline:         devCfg.RDMABaseline.Clone(),
+			})
+		}
+	}
+	return out
+}
+
+// BackfillRDMABaselineIfPresent populates PodMeta, NICMeta, and RDMABaseline
+// for an existing device entry only if the Pod and device are still present in
+// the store and RDMABaseline is still nil. This prevents a startup Synchronize
+// backfill from resurrecting a Pod that was concurrently unprepared.
+func (s *PodConfigStore) BackfillRDMABaselineIfPresent(
+	podUID types.UID,
+	deviceName string,
+	podMeta *PodWorkloadMeta,
+	nicMeta *PhysicalNICMeta,
+	baseline *metrics.RDMABaseline,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	podCfg, ok := s.configs[podUID]
+	if !ok {
+		return
+	}
+	devCfg, ok := podCfg.DeviceConfigs[deviceName]
+	if !ok || devCfg.RDMABaseline != nil {
+		return
+	}
+	if podMeta != nil && devCfg.PodMeta == nil {
+		devCfg.PodMeta = podMeta
+	}
+	if nicMeta != nil && devCfg.NICMeta == nil {
+		devCfg.NICMeta = nicMeta
+	}
+	devCfg.RDMABaseline = baseline
+
+	if s.checkpointer != nil {
+		if err := s.checkpointer.Store(podUID, deviceName, devCfg); err != nil {
+			klog.Warningf("failed to checkpoint backfilled RDMA baseline for pod %s device %s: %v", podUID, deviceName, err)
+			return
+		}
+	}
+	podCfg.DeviceConfigs[deviceName] = devCfg
 }
 
 // DeleteClaim removes all configurations and allocated IPs associated with a given
