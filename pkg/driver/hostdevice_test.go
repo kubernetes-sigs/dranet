@@ -25,11 +25,13 @@ import (
 	"os/exec"
 	"path"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/mdlayher/packet"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -215,7 +217,7 @@ func test_nhNetdev_Namespaced(t *testing.T) {
 		}
 	}()
 
-	err = nsDetachNetdev(containerNsPath, config.Name, ifaceName)
+	err = nsDetachNetdev(containerNsPath, config.Name, apis.InterfaceConfig{Name: ifaceName})
 	if err != nil {
 		t.Fatalf("failed to detach netdev from namespace: %v", err)
 	}
@@ -527,7 +529,7 @@ func test_nsDetachNetdevFromNSUsesOpenNamespace_Namespaced(t *testing.T) {
 	if err := netns.DeleteNamed(nsName); err != nil {
 		t.Fatalf("failed to remove network namespace path: %v", err)
 	}
-	if err := nsDetachNetdevFromNS(targetNs, containerNsPath, "dranet0", ifaceName); err != nil {
+	if err := nsDetachNetdevFromNS(targetNs, containerNsPath, "dranet0", apis.InterfaceConfig{Name: ifaceName}); err != nil {
 		t.Fatalf("failed to detach with open namespace handle: %v", err)
 	}
 
@@ -537,5 +539,166 @@ func test_nsDetachNetdevFromNSUsesOpenNamespace_Namespaced(t *testing.T) {
 	}
 	if returnedDev.Attrs().Flags&net.FlagUp == 0 {
 		t.Error("network device was not brought up after detach")
+	}
+}
+
+// newVethTestEnv creates a Pod network namespace and, in the host namespace,
+// an up veth device with MTU 1500 to move into it. The peer stays on the host.
+// Unlike a dummy device, a veth accepts an MTU above 1500 and a new MAC.
+func newVethTestEnv(t *testing.T) (*ipvlanTestEnv, netlink.Link) {
+	t.Helper()
+	origns, err := netns.Get()
+	if err != nil {
+		t.Fatalf("unexpected error trying to get namespace: %v", err)
+	}
+	t.Cleanup(func() { origns.Close() })
+
+	rndString := make([]byte, 4)
+	if _, err := rand.Read(rndString); err != nil {
+		t.Fatalf("fail to generate random name: %v", err)
+	}
+	nsName := fmt.Sprintf("ns%x", rndString)
+	runtime.LockOSThread()
+	testNS, err := netns.NewNamed(nsName)
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("Failed to create network namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		testNS.Close()
+		_ = netns.DeleteNamed(nsName)
+	})
+	setErr := netns.Set(origns)
+	runtime.UnlockOSThread()
+	if setErr != nil {
+		t.Fatalf("failed to switch back to the host namespace: %v", setErr)
+	}
+
+	name, peer := fmt.Sprintf("tv%x", rndString), fmt.Sprintf("tp%x", rndString)
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: 1500}, PeerName: peer}
+	if err := netlink.LinkAdd(veth); err != nil {
+		t.Fatalf("Failed to add veth pair: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, n := range []string{name, peer} {
+			if link, err := nlwrap.LinkByName(n); err == nil {
+				_ = netlink.LinkDel(link)
+			}
+		}
+	})
+	link, err := nlwrap.LinkByName(name)
+	if err != nil {
+		t.Fatalf("Failed to get veth %s: %v", name, err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatalf("Failed to set up veth %s: %v", name, err)
+	}
+	return &ipvlanTestEnv{origns: origns, testNS: testNS, nsPath: path.Join("/run/netns", nsName), parent: name}, link
+}
+
+func assertHostLinkAttrs(t *testing.T, name string, wantMTU int, wantMAC net.HardwareAddr) {
+	t.Helper()
+	returnedDev, err := nlwrap.LinkByName(name)
+	if err != nil {
+		t.Fatalf("network device was not returned to the host: %v", err)
+	}
+	if got := returnedDev.Attrs().MTU; got != wantMTU {
+		t.Errorf("host MTU after detach = %d, want %d", got, wantMTU)
+	}
+	if got := returnedDev.Attrs().HardwareAddr; !bytes.Equal(got, wantMAC) {
+		t.Errorf("host hardware address after detach = %s, want %s", got, wantMAC)
+	}
+	if returnedDev.Attrs().Flags&net.FlagUp == 0 {
+		t.Error("network device was not brought up after detach")
+	}
+}
+
+func Test_nsDetachNetdevRestoresHostLinkAttrs(t *testing.T) {
+	userns.Run(t, test_nsDetachNetdevRestoresHostLinkAttrs_Namespaced, syscall.CLONE_NEWNET, syscall.CLONE_NEWNS)
+}
+
+func test_nsDetachNetdevRestoresHostLinkAttrs_Namespaced(t *testing.T) {
+	env, link := newVethTestEnv(t)
+	hostMAC := slices.Clone(link.Attrs().HardwareAddr)
+
+	podConfig := apis.InterfaceConfig{
+		Name:         "dranet0",
+		MTU:          ptr.To[int32](9000),
+		HardwareAddr: ptr.To("02:00:00:00:00:42"),
+	}
+	host := apis.InterfaceConfig{Name: env.parent}
+	recordHostLinkAttrs(&host, podConfig, link)
+
+	data, err := nsAttachNetdev(env.parent, env.nsPath, podConfig)
+	if err != nil {
+		t.Fatalf("nsAttachNetdev() error: %v", err)
+	}
+	if data.HardwareAddress != "02:00:00:00:00:42" {
+		t.Fatalf("Pod hardware address = %s, want 02:00:00:00:00:42", data.HardwareAddress)
+	}
+
+	if err := nsDetachNetdev(env.nsPath, "dranet0", host); err != nil {
+		t.Fatalf("nsDetachNetdev() error: %v", err)
+	}
+	assertHostLinkAttrs(t, env.parent, 1500, hostMAC)
+}
+
+func Test_nsAttachNetdevRollbackRestoresHostLinkAttrs(t *testing.T) {
+	userns.Run(t, test_nsAttachNetdevRollbackRestoresHostLinkAttrs_Namespaced, syscall.CLONE_NEWNET, syscall.CLONE_NEWNS)
+}
+
+func test_nsAttachNetdevRollbackRestoresHostLinkAttrs_Namespaced(t *testing.T) {
+	env, link := newVethTestEnv(t)
+	hostMAC := slices.Clone(link.Attrs().HardwareAddr)
+
+	config := apis.InterfaceConfig{
+		Name:         "dranet0",
+		MTU:          ptr.To[int32](9000),
+		HardwareAddr: ptr.To("02:00:00:00:00:42"),
+		// The duplicate address makes the setup fail after the move.
+		Addresses: []string{"192.0.2.10/24", "192.0.2.10/24"},
+	}
+	if _, err := nsAttachNetdev(env.parent, env.nsPath, config); err == nil || !strings.Contains(err.Error(), "failed to set up address") {
+		t.Fatalf("nsAttachNetdev() error = %v, want an address setup error", err)
+	}
+	assertLinksExactly(t, env, "lo")
+	assertHostLinkAttrs(t, env.parent, 1500, hostMAC)
+}
+
+func Test_recordHostLinkAttrs(t *testing.T) {
+	mac, err := net.ParseMAC("02:00:00:00:00:01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth1", MTU: 1460, HardwareAddr: mac}}
+	tests := []struct {
+		name      string
+		podConfig apis.InterfaceConfig
+		want      apis.InterfaceConfig
+	}{
+		{
+			name:      "claim changes neither",
+			podConfig: apis.InterfaceConfig{Name: "net1"},
+			want:      apis.InterfaceConfig{Name: "eth1"},
+		},
+		{
+			name:      "claim changes the MTU",
+			podConfig: apis.InterfaceConfig{MTU: ptr.To[int32](8896)},
+			want:      apis.InterfaceConfig{Name: "eth1", MTU: ptr.To[int32](1460)},
+		},
+		{
+			name:      "claim changes the hardware address",
+			podConfig: apis.InterfaceConfig{HardwareAddr: ptr.To("02:00:00:00:00:02")},
+			want:      apis.InterfaceConfig{Name: "eth1", HardwareAddr: ptr.To("02:00:00:00:00:01")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := apis.InterfaceConfig{Name: "eth1"}
+			recordHostLinkAttrs(&got, tt.podConfig, link)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("recordHostLinkAttrs() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
