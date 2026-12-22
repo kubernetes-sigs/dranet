@@ -219,6 +219,7 @@ func (np *NetworkDriver) prepareResourceClaim(ctx context.Context, claim *resour
 			Err: fmt.Errorf("error creating netlink handle %v", err),
 		}
 	}
+	defer nlHandle.Close()
 
 	rulesByTable, err := getRuleInfo(nlHandle)
 	if err != nil {
