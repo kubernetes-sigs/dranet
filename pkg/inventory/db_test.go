@@ -1104,6 +1104,140 @@ func TestAddRDMAAttributesStandalone(t *testing.T) {
 	})
 }
 
+func TestAddRDMAAttributesWithRDMA(t *testing.T) {
+	t.Run("zero host RDMA devices preserves pre-set AttrRDMADevice and marks others rdma=false", func(t *testing.T) {
+		devices := []resourceapi.Device{
+			{
+				Name: "preset",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("eth0")},
+					apis.AttrRDMADevice:    {StringValue: ptr.To("mlx5_0")},
+				},
+			},
+			{
+				Name: "veth0",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("veth0")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				},
+			},
+			{
+				Name: "pci-only",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrPCIAddress: {StringValue: ptr.To("0000:1d:00.0")},
+				},
+			},
+		}
+		db := &DB{}
+		result := db.addRDMAAttributesWithRDMA(hostDevices(devices...), nil)
+
+		if v, ok := result[0].Attributes[apis.AttrRDMA]; !ok || v.BoolValue == nil || !*v.BoolValue {
+			t.Errorf("preset AttrRDMA = %v, want true", v)
+		}
+		if v, ok := result[0].Attributes[apis.AttrRDMADevice]; !ok || v.StringValue == nil || *v.StringValue != "mlx5_0" {
+			t.Errorf("preset AttrRDMADevice = %v, want mlx5_0", v)
+		}
+		for _, idx := range []int{1, 2} {
+			if v, ok := result[idx].Attributes[apis.AttrRDMA]; !ok || v.BoolValue == nil || *v.BoolValue {
+				t.Errorf("device[%d] AttrRDMA = %v, want false", idx, v)
+			}
+			if _, ok := result[idx].Attributes[apis.AttrRDMADevice]; ok {
+				t.Errorf("device[%d] unexpectedly set AttrRDMADevice", idx)
+			}
+		}
+	})
+
+	t.Run("matches virtual and physical RDMA netdevs via gid_attrs/ndevs and skips non-RDMA virtual links", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestSysfsFile(t, dir, "mlx5_0/ports/1/gid_attrs/ndevs/0", "eth1\n")
+		writeTestSysfsFile(t, dir, "mlx5_0/ports/1/link_layer", "Ethernet\n")
+		writeTestSysfsFile(t, dir, "mlx5_bond_0/ports/1/gid_attrs/ndevs/0", "bond0\n")
+		writeTestSysfsFile(t, dir, "mlx5_bond_0/ports/1/gid_attrs/ndevs/1", "bond0.100\n")
+		writeTestSysfsFile(t, dir, "mlx5_bond_0/ports/1/link_layer", "Ethernet\n")
+		writeTestSysfsFile(t, dir, "rxe0/ports/1/gid_attrs/ndevs/0", "veth-rxe\n")
+		writeTestSysfsFile(t, dir, "rxe0/ports/1/link_layer", "Ethernet\n")
+
+		devices := []resourceapi.Device{
+			{
+				Name: "eth1",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("eth1")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(false)},
+				},
+			},
+			{
+				Name: "bond0",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("bond0")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				},
+			},
+			{
+				Name: "bond0-100",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("bond0.100")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				},
+			},
+			{
+				Name: "veth-rxe",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("veth-rxe")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				},
+			},
+			{
+				Name: "veth-plain",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("veth-plain")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				},
+			},
+			{
+				Name: "eth-nonrdma",
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					apis.AttrInterfaceName: {StringValue: ptr.To("dranet-nonexistent-eth")},
+					apis.AttrVirtual:       {BoolValue: ptr.To(false)},
+				},
+			},
+		}
+
+		db := &DB{infinibandSysfsPath: dir}
+		result := db.addRDMAAttributesWithRDMA(hostDevices(devices...), []string{"mlx5_0", "mlx5_bond_0", "rxe0"})
+
+		want := []struct {
+			rdma       bool
+			rdmaDev    string
+			linkLayers []string
+		}{
+			{rdma: true, rdmaDev: "mlx5_0", linkLayers: []string{"Ethernet"}},
+			{rdma: true, rdmaDev: "mlx5_bond_0", linkLayers: []string{"Ethernet"}},
+			{rdma: true, rdmaDev: "mlx5_bond_0", linkLayers: []string{"Ethernet"}},
+			{rdma: true, rdmaDev: "rxe0", linkLayers: []string{"Ethernet"}},
+			{rdma: false},
+			{rdma: false},
+		}
+
+		for i, w := range want {
+			gotRDMA, ok := result[i].Attributes[apis.AttrRDMA]
+			if !ok || gotRDMA.BoolValue == nil || *gotRDMA.BoolValue != w.rdma {
+				t.Errorf("%s: AttrRDMA = %v, want %v", result[i].Name, gotRDMA, w.rdma)
+			}
+			gotDev, hasDev := result[i].Attributes[apis.AttrRDMADevice]
+			if w.rdmaDev == "" {
+				if hasDev {
+					t.Errorf("%s: unexpected AttrRDMADevice = %v", result[i].Name, gotDev)
+				}
+			} else if !hasDev || gotDev.StringValue == nil || *gotDev.StringValue != w.rdmaDev {
+				t.Errorf("%s: AttrRDMADevice = %v, want %q", result[i].Name, gotDev, w.rdmaDev)
+			}
+			if diff := cmp.Diff(w.linkLayers, result[i].rdmaLinkLayers); diff != "" {
+				t.Errorf("%s: rdmaLinkLayers mismatch (-want +got):\n%s", result[i].Name, diff)
+			}
+		}
+	})
+}
+
 func TestIsIBOnlyDevice(t *testing.T) {
 	rdma := func(name string) resourceapi.DeviceAttribute {
 		return resourceapi.DeviceAttribute{StringValue: ptr.To(name)}

@@ -323,3 +323,42 @@ func pciAddressForRDMADevice(basePath, rdmaDevName string) (*pciAddress, error) 
 	}
 	return addr, nil
 }
+
+// buildNetdevRDMAMap scans <basePath>/<rdmaDev>/ports/<port>/gid_attrs/ndevs/*
+// once per scan to map Ethernet netdev names (including virtual RDMA bonds,
+// VLANs, and Soft-RoCE devices) to their RDMA device name without running
+// rdmamap's per-interface netlink and sysfs walk.
+func buildNetdevRDMAMap(basePath string, rdmaDevNames []string) map[string]string {
+	if len(rdmaDevNames) == 0 {
+		return nil
+	}
+	netdevToRDMA := make(map[string]string)
+	for _, dev := range rdmaDevNames {
+		portsDir := filepath.Join(basePath, dev, "ports")
+		ports, err := os.ReadDir(portsDir)
+		if err != nil {
+			continue
+		}
+		for _, port := range ports {
+			ndevsDir := filepath.Join(portsDir, port.Name(), "gid_attrs", "ndevs")
+			ndevs, err := os.ReadDir(ndevsDir)
+			if err != nil {
+				continue
+			}
+			for _, ndev := range ndevs {
+				data, err := os.ReadFile(filepath.Join(ndevsDir, ndev.Name()))
+				if err != nil {
+					continue
+				}
+				ifName := strings.TrimSpace(string(data))
+				if ifName == "" {
+					continue
+				}
+				if _, exists := netdevToRDMA[ifName]; !exists {
+					netdevToRDMA[ifName] = dev
+				}
+			}
+		}
+	}
+	return netdevToRDMA
+}
