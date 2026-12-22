@@ -1573,3 +1573,50 @@ func testRunCanRestartAndCancelWithoutConsumer(t *testing.T) {
 		return ipv4 != nil && *ipv4 == "192.0.2.20/24"
 	})
 }
+
+func TestAddLinkAttributesVirtual(t *testing.T) {
+	userns.Run(t, testAddLinkAttributesVirtual_Namespaced, syscall.CLONE_NEWNET)
+}
+
+func testAddLinkAttributesVirtual_Namespaced(t *testing.T) {
+	const ifName = "virt0"
+	dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: ifName}}
+	if err := netlink.LinkAdd(dummy); err != nil {
+		t.Fatalf("LinkAdd(%s): %v", ifName, err)
+	}
+	t.Cleanup(func() { _ = netlink.LinkDel(dummy) })
+
+	link, err := netlink.LinkByName(ifName)
+	if err != nil {
+		t.Fatalf("LinkByName(%s): %v", ifName, err)
+	}
+
+	for _, isVirt := range []bool{true, false} {
+		t.Run(fmt.Sprintf("isVirt=%t", isVirt), func(t *testing.T) {
+			device := &resourceapi.Device{
+				Name:       ifName,
+				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{},
+			}
+			addLinkAttributesWithVirtual(device, link, isVirt)
+
+			if got := device.Attributes[apis.AttrInterfaceName]; got.StringValue == nil || *got.StringValue != ifName {
+				t.Errorf("AttrInterfaceName = %+v, want %q", got, ifName)
+			}
+			if got := device.Attributes[apis.AttrType]; got.StringValue == nil || *got.StringValue != "dummy" {
+				t.Errorf("AttrType = %+v, want %q", got, "dummy")
+			}
+			if got := device.Attributes[apis.AttrVirtual]; got.BoolValue == nil || *got.BoolValue != isVirt {
+				t.Errorf("AttrVirtual = %+v, want %t", got, isVirt)
+			}
+			if got := device.Attributes[apis.AttrSRIOV]; got.BoolValue == nil || *got.BoolValue {
+				t.Errorf("AttrSRIOV = %+v, want false", got)
+			}
+			if _, ok := device.Attributes[apis.AttrSRIOVVfs]; ok {
+				t.Errorf("AttrSRIOVVfs unexpectedly set for %s", ifName)
+			}
+			if _, ok := device.Attributes[apis.AttrIsSriovVf]; ok {
+				t.Errorf("AttrIsSriovVf unexpectedly set for %s", ifName)
+			}
+		})
+	}
+}
