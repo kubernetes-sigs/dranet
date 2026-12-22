@@ -13,6 +13,12 @@ const (
 	// owner: @purvavj
 	// alpha: v1.4.0
 	PersistentResourceSliceAttributes featuregate.Feature = "PersistentResourceSliceAttributes"
+
+	// RDMAMetrics gates the Pod-level RDMA workload telemetry collector and
+	// the /metrics/workload Prometheus endpoint.
+	// owner: @purvavj
+	// alpha: v1.7.0
+	RDMAMetrics featuregate.Feature = "RDMAMetrics"
 )
 
 // DefaultMutableFeatureGate is a mutable feature gate used only for registration
@@ -32,6 +38,10 @@ func init() {
 			PreRelease: featuregate.Alpha,
 		},
 		PersistentResourceSliceAttributes: {
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+		},
+		RDMAMetrics: {
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 		},
