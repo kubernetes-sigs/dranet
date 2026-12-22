@@ -700,12 +700,27 @@ func validateVFMTU(vfName, pfName string, requestedMTU, pfMTU int) error {
 // table IDs and values are slices of RuleConfig. Rules associated with the
 // main or local tables are ignored.
 func getRuleInfo(nlHandle nlwrap.Handle) (map[int][]apis.RuleConfig, error) {
-	rulesByTable := make(map[int][]apis.RuleConfig)
 	rules, err := nlHandle.RuleList(netlink.FAMILY_ALL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ip rules: %w", err)
 	}
+	return groupRulesByTable(rules), nil
+}
+
+// groupRulesByTable converts the host rules that point to a route table, other
+// than main and local, to RuleConfig and groups them by table. Rules that match
+// on a selector RuleConfig cannot carry are skipped, see unsupportedRuleSelector.
+func groupRulesByTable(rules []netlink.Rule) map[int][]apis.RuleConfig {
+	rulesByTable := make(map[int][]apis.RuleConfig)
 	for _, rule := range rules {
+		// Only care about rules with route tables associated, and exclude main and local tables.
+		if rule.Table <= 0 || rule.Table == unix.RT_TABLE_MAIN || rule.Table == unix.RT_TABLE_LOCAL {
+			continue
+		}
+		if selector := unsupportedRuleSelector(rule); selector != "" {
+			klog.V(2).Infof("Not copying rule %s for table %d to the Pod: it matches on %s, which cannot be reproduced in the Pod", rule.String(), rule.Table, selector)
+			continue
+		}
 		ruleCfg := apis.RuleConfig{
 			Priority: rule.Priority,
 			Table:    rule.Table,
@@ -716,13 +731,48 @@ func getRuleInfo(nlHandle nlwrap.Handle) (map[int][]apis.RuleConfig, error) {
 		if rule.Dst != nil {
 			ruleCfg.Destination = rule.Dst.String()
 		}
-		// Only care about rules with route tables associated, and exclude main and local tables.
-		if rule.Table > 0 && rule.Table != unix.RT_TABLE_MAIN && rule.Table != unix.RT_TABLE_LOCAL {
-			klog.V(5).Infof("Found rule %s for table %d", rule.String(), rule.Table)
-			rulesByTable[rule.Table] = append(rulesByTable[rule.Table], ruleCfg)
-		}
+		klog.V(5).Infof("Found rule %s for table %d", rule.String(), rule.Table)
+		rulesByTable[rule.Table] = append(rulesByTable[rule.Table], ruleCfg)
 	}
-	return rulesByTable, nil
+	return rulesByTable
+}
+
+// unsupportedRuleSelector returns the name of the first selector of a host rule
+// that RuleConfig cannot carry, or "" if there is none. RuleConfig only holds
+// the priority, source, destination and table, so a copy of a rule that also
+// matches on, for example, a firewall mark or an input interface would match
+// every packet from the source in the Pod, and a copy of an inverted rule
+// would match exactly the packets the host rule excludes.
+func unsupportedRuleSelector(rule netlink.Rule) string {
+	switch {
+	case rule.Invert:
+		return "not"
+	case rule.Mark != 0 || (rule.Mask != nil && *rule.Mask != 0):
+		return "fwmark"
+	case rule.IifName != "":
+		return "iif"
+	case rule.OifName != "":
+		return "oif"
+	case rule.Tos != 0:
+		return "tos"
+	case rule.TunID != 0:
+		return "tun_id"
+	case rule.IPProto != 0:
+		return "ipproto"
+	case rule.Sport != nil:
+		return "sport"
+	case rule.Dport != nil:
+		return "dport"
+	case rule.UIDRange != nil:
+		return "uidrange"
+	case rule.Flow > 0:
+		return "realms"
+	case rule.SuppressPrefixlen >= 0:
+		return "suppress_prefixlength"
+	case rule.SuppressIfgroup >= 0:
+		return "suppress_ifgroup"
+	}
+	return ""
 }
 
 // getRouteInfo retrieves all routes associated with a given network interface.
