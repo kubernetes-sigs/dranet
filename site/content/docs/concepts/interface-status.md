@@ -16,6 +16,7 @@ The `conditions` array provides a timeline of the device's state and indicates w
 * **`Ready` (type `NetworkDeviceReady`)**: Indicates that the network device has been successfully moved into the Pod's network namespace and is configured.
 * **`NetworkReady`**: Signifies that the network interface within the Pod has been successfully configured with its IP addresses and routes.
 * **`RDMALinkReady`**: (Applies only when RDMA is used in exclusive mode) Indicates that the associated RDMA link device has been successfully moved into the Pod's network namespace.
+* **`Ready` (reason `VFIODeviceReady`)**: (Applies only to claims with a `vfio` config) Indicates that the PCI function is bound to `vfio-pci` and its VFIO character devices are added to the Pod's containers. No `NetworkReady` condition or `networkData` is reported, because the Pod gets no network interface. See [VFIO](/docs/concepts/vfio/).
 
 Each condition includes:
 * **`lastTransitionTime`**: The timestamp when the condition last changed.
@@ -91,3 +92,12 @@ status:
   - name: pod3
     resource: pods
 ```
+
+### In-Container Device Metadata (KEP-5304)
+
+In addition to `ResourceClaim.status.devices`, DRANET exposes allocated device metadata directly inside workload containers following the [KEP-5304](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/5304-dra-device-attributes-downward-api/README.md) (`metadata.resource.k8s.io`) file format and directory layout. DRANET mounts these files read-only via NRI without requiring CDI:
+
+* **Direct `ResourceClaim`**: `/var/run/kubernetes.io/dra-device-attributes/resourceclaims/<claimName>/<requestName>/dra.net-metadata.json`
+* **`ResourceClaimTemplate`**: `/var/run/kubernetes.io/dra-device-attributes/resourceclaimtemplates/<podClaimName>/<requestName>/dra.net-metadata.json`
+
+Each file is a multi-version JSON stream (`metadata.resource.k8s.io/v1beta1` followed by `metadata.resource.k8s.io/v1alpha1`) readable by standard consumers such as `k8s.io/dynamic-resource-allocation/devicemetadata`. It includes the device's `ResourceSlice` attributes (including a derived `resource.kubernetes.io/pciBusID` attribute for PCI devices when space permits) and live `networkData` written during `RunPodSandbox` before containers start. Because each driver writes its own `<driverName>-metadata.json` file, DRANET's NRI mounts coexist cleanly with CDI-mounted metadata files from other DRA drivers in the same request directory.

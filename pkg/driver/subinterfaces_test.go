@@ -485,9 +485,12 @@ func testCreateSubinterfaceInNS_RollsBackOnConfigureFailure_Namespaced(t *testin
 	}
 
 	status := resourceapply.AllocatedDeviceStatus()
-	err := createSubinterfaceInNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status)
+	networkData, err := createSubinterfaceInNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status)
 	if err == nil || !strings.Contains(err.Error(), "error configuring device net-dev-0 routes") {
 		t.Fatalf("createSubinterfaceInNS() error = %v, want a routes configuration error", err)
+	}
+	if networkData != nil {
+		t.Errorf("createSubinterfaceInNS() returned networkData %+v after failure, want nil", networkData)
 	}
 	assertLinksExactly(t, env, "lo")
 	// A failed configuration must not report the device.
@@ -518,9 +521,12 @@ func testAttachNetdevToNS_RollsBackOnConfigureFailure_Namespaced(t *testing.T) {
 	}
 
 	status := resourceapply.AllocatedDeviceStatus()
-	err := attachNetdevToNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status)
+	networkData, err := attachNetdevToNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status)
 	if err == nil || !strings.Contains(err.Error(), "error configuring device net-dev-0 routes") {
 		t.Fatalf("attachNetdevToNS() error = %v, want a routes configuration error", err)
+	}
+	if networkData != nil {
+		t.Errorf("attachNetdevToNS() returned networkData %+v after failure, want nil", networkData)
 	}
 	assertLinksExactly(t, env, "lo")
 	if _, err := nlwrap.LinkByName(env.parent); err != nil {
@@ -554,8 +560,12 @@ func testCreateSubinterfaceInNS_ReportsStatusOnSuccess_Namespaced(t *testing.T) 
 	}
 
 	status := resourceapply.AllocatedDeviceStatus()
-	if err := createSubinterfaceInNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status); err != nil {
+	networkData, err := createSubinterfaceInNS(context.Background(), env.nsPath, "net-dev-0", deviceCfg, status)
+	if err != nil {
 		t.Fatalf("createSubinterfaceInNS() error = %v", err)
+	}
+	if networkData == nil || networkData.InterfaceName != "dranet0" {
+		t.Fatalf("createSubinterfaceInNS() networkData = %+v, want InterfaceName dranet0", networkData)
 	}
 
 	conditions := map[string]metav1.ConditionStatus{}

@@ -323,6 +323,19 @@ func TestPodConfigStore_DeleteClaim(t *testing.T) {
 			},
 		},
 		{
+			name: "delete one claim of a pod that also uses another claim",
+			initialConfigs: func() *PodConfigStore {
+				s := mustNewPodConfigStore()
+				s.SetDeviceConfig(podUID1, dev1, config1_1) // Pod1, Dev1, Claim1
+				s.SetDeviceConfig(podUID1, dev2, config3_1) // Pod1, Dev2, Claim2
+				return s
+			},
+			claimToDelete: claim1,
+			expectedPodsAfter: map[types.UID]PodConfig{
+				podUID1: {DeviceConfigs: map[string]DeviceConfig{dev2: config3_1}}, // Claim2 is released on its own unprepare
+			},
+		},
+		{
 			name: "delete non-existent claim",
 			initialConfigs: func() *PodConfigStore {
 				s := mustNewPodConfigStore()

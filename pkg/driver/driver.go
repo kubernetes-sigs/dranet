@@ -150,6 +150,10 @@ type NetworkDriver struct {
 	// kubelet runs with a non-default --root-dir.
 	kubeletRootDir string
 
+	// metadataDir is the host directory where KEP-5304 device metadata files are
+	// written. Initialized in Start() under <kubeletRootDir>/plugins/<driverName>/dra-device-metadata.
+	metadataDir string
+
 	clock clock.WithTicker // Injectable clock for testing
 
 	// draRegistered is true from the registration of the DRA plugin in the
@@ -158,6 +162,9 @@ type NetworkDriver struct {
 	// nriConnected is true while the NRI plugin has a connection to the
 	// container runtime. Only runNRI changes it.
 	nriConnected atomic.Bool
+
+	// vfioBinder performs the vfio-pci rebind. Nil means sysfs; tests set a fake.
+	vfioBinder pciBinder
 }
 
 type Option func(*NetworkDriver)
@@ -256,6 +263,9 @@ func (np *NetworkDriver) Start(ctx context.Context) error {
 	err = os.MkdirAll(driverPluginPath, 0750)
 	if err != nil {
 		return fmt.Errorf("failed to create plugin path %s: %v", driverPluginPath, err)
+	}
+	if np.metadataDir == "" {
+		np.metadataDir = filepath.Join(driverPluginPath, metadataSubDir)
 	}
 
 	// Derive the registration and plugin data directories from the kubelet root

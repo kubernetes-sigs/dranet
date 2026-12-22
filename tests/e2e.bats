@@ -101,7 +101,7 @@ cleanup_pci_topology_test() {
     for name in pci261p0 pci261p1; do
       if ip link show "$name" >/dev/null 2>&1; then ip link delete "$name"; fi
     done
-    case "$1" in /var/tmp/dranet-pci261.*) rm -rf -- "$1" ;; esac
+    case "$1" in /var/tmp/dranet-pci261.*|/var/tmp/dranet-vfio.*) rm -rf -- "$1" ;; esac
   ' bash "${PCI_TEST_ROOT:-}" || return 1
 }
 
@@ -174,6 +174,21 @@ wait_for_ready_pods() {
   local timeout="${2:-30s}"
   kubectl wait --timeout="$timeout" --for=create pods -l "$selector"
   kubectl wait --timeout="$timeout" --for=condition=ready pods -l "$selector"
+}
+
+wait_for_claim_prepare_failure() {
+  local claim="$1"
+  local message="$2"
+  local events=""
+  for _ in $(seq 1 30); do
+    events=$(kubectl get events --field-selector "involvedObject.name=$claim,reason=ClaimPrepareFailed" -o jsonpath='{.items[*].message}')
+    if [[ "$events" == *"$message"* ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "no ClaimPrepareFailed event for $claim containing \"$message\", got: $events"
+  return 1
 }
 
 # ---- TESTS ----
@@ -1043,4 +1058,151 @@ EOF
   run kubectl logs dhcp-server
   assert_success
   assert_output --partial "sending ACK"
+}
+
+@test "KEP-5304 device metadata is mounted read-only and cleaned up" {
+  docker exec "$CLUSTER_NAME"-worker bash -c "ip link add dummy0 type dummy"
+  docker exec "$CLUSTER_NAME"-worker bash -c "ip link set up dev dummy0"
+
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/deviceclass.yaml
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim.yaml
+  wait_for_ready_pods app=pod 30s
+
+  local CLAIM_META_PATH="/var/run/kubernetes.io/dra-device-attributes/resourceclaims/dummy-interface-static-ip/req-dummy/dra.net-metadata.json"
+  run kubectl exec pod1 -- cat "$CLAIM_META_PATH"
+  assert_success
+  assert_output --partial '"apiVersion": "metadata.resource.k8s.io/v1beta1"'
+  assert_output --partial '"apiVersion": "metadata.resource.k8s.io/v1alpha1"'
+  assert_output --partial '"interfaceName": "eth99"'
+  assert_output --partial '169.254.169.13/24'
+
+  # Metadata file must be mounted read-only inside the container.
+  run kubectl exec pod1 -- sh -c "echo test >> $CLAIM_META_PATH"
+  assert_failure
+
+  # Host metadata directory must be cleaned up after pod deletion and unprepare.
+  kubectl delete -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim.yaml --wait=true
+  local cleaned=false
+  for _ in $(seq 1 15); do
+    if ! docker exec "$CLUSTER_NAME"-worker test -e /var/lib/kubelet/plugins/dra.net/dra-device-metadata/default_dummy-interface-static-ip; then
+      cleaned=true
+      break
+    fi
+    sleep 1
+  done
+  [ "$cleaned" = "true" ]
+
+  # Verify ResourceClaimTemplate metadata path layout as well.
+  docker exec "$CLUSTER_NAME"-worker2 bash -c "ip link add dummy0 type dummy"
+  docker exec "$CLUSTER_NAME"-worker2 bash -c "ip addr add 169.254.169.14/32 dev dummy0"
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaimtemplate.yaml
+  wait_for_ready_pods app=MyApp 30s
+
+  local POD_NAME
+  POD_NAME=$(kubectl get pods -l app=MyApp -o name)
+  local TPL_META_PATH="/var/run/kubernetes.io/dra-device-attributes/resourceclaimtemplates/phy-interfaces/phy-interfaces-template/dra.net-metadata.json"
+  run kubectl exec "$POD_NAME" -- cat "$TPL_META_PATH"
+  assert_success
+  assert_output --partial '"podClaimName": "phy-interfaces"'
+  assert_output --partial '"interfaceName": "dummy0"'
+  assert_output --partial '169.254.169.14/32'
+}
+
+@test "vfio claim is refused for a device that is not a PCI function" {
+  PCI_TEST_NODE="$CLUSTER_NAME-worker"
+  docker exec "$PCI_TEST_NODE" bash -c "ip link add dummy0 type dummy"
+  docker exec "$PCI_TEST_NODE" bash -c "ip link set up dev dummy0"
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/deviceclass.yaml
+
+  run wait_for_pci_topology '[.[] | select(.name == "dummy0")] | length == 1 and all(.[]; .attributes | has("dra.net/vfio") | not)'
+  assert_success
+
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim_vfio.yaml
+  run wait_for_claim_prepare_failure dummy-interface-vfio "vfio requires a PCI device"
+  assert_success
+}
+
+@test "a PCI function that can be bound to vfio-pci publishes dra.net/vfio and its PCI bus ID in the device metadata" {
+  PCI_TEST_NODE="$CLUSTER_NAME-worker"
+  docker exec "$PCI_TEST_NODE" test -d /sys/kernel/iommu_groups || skip "the kernel has no IOMMU support"
+  kubectl get daemonset dranet -n kube-system -o json |
+    jq '.spec' > "$BATS_TEST_TMPDIR/pci-original-spec.json"
+  PCI_TEST_ROOT=$(docker exec "$PCI_TEST_NODE" mktemp -d /var/tmp/dranet-vfio.XXXXXX)
+
+  # Two real netdevs on two synthetic PCI functions. Only 0000:ee:00.0 has an
+  # IOMMU group, so only it can be bound to vfio-pci.
+  docker exec -i "$PCI_TEST_NODE" bash -es -- "$PCI_TEST_ROOT" <<'EOF'
+root=$1
+mkdir -p "$root/net" "$root/pci" "$root/drivers/dummy" "$root/drivers/vfio-pci" "$root/iommu_groups/7/devices"
+cp -a /sys/class/net/. "$root/net/"
+# Kind's runtime hook bind-mounts these DMI files when starting a container.
+mkdir -p "$root/devices/virtual/dmi/id"
+touch "$root/devices/virtual/dmi/id/product_name" "$root/devices/virtual/dmi/id/product_uuid"
+mkdir -p "$root/devices/system/node/node0/hugepages"
+printf 'Node 0 MemTotal: 1024 kB\n' > "$root/devices/system/node/node0/meminfo"
+printf '10\n' > "$root/devices/system/node/node0/distance"
+printf '0\n' > "$root/devices/system/node/online"
+for fn in 0 1; do
+  ip link add "pcivfio$fn" type dummy
+  ip link set "pcivfio$fn" up
+  dev="$root/devices/pci0000:ee/0000:ee:00.$fn"
+  mkdir -p "$dev/net/pcivfio$fn"
+  printf 'pci:v00001234d00005678sv00001234sd00000001bc02sc00i00\n' > "$dev/modalias"
+  printf '0\n' > "$dev/numa_node"
+  ln -s /sys/bus/pci/drivers/dummy "$dev/driver"
+  ln -s ../../../devices/pci0000:ee/0000:ee:00.$fn "$root/pci/0000:ee:00.$fn"
+  ln -sfn "/sys/devices/pci0000:ee/0000:ee:00.$fn/net/pcivfio$fn" "$root/net/pcivfio$fn"
+done
+ln -s /sys/kernel/iommu_groups/7 "$root/devices/pci0000:ee/0000:ee:00.0/iommu_group"
+ln -s /sys/devices/pci0000:ee/0000:ee:00.0 "$root/iommu_groups/7/devices/0000:ee:00.0"
+printf '1234  DRANET Test Vendor\n\t5678  DRANET Test NIC\n\t\t1234 0001  DRANET Test Subsystem\n\nC 02  Network controller\n\t00  Ethernet controller\n' > "$root/pci.ids"
+EOF
+
+  # OnDelete prevents other nodes from rolling to this test-only template. The
+  # fixture is read-only, so a rebind cannot change it.
+  local patch
+  patch=$(jq -n --arg root "$PCI_TEST_ROOT" '
+    [
+      {op: "replace", path: "/spec/updateStrategy", value: {type: "OnDelete"}},
+      {op: "add", path: "/spec/template/spec/volumes/-",
+       value: {name: "vfio-fixture", hostPath: {path: $root, type: "Directory"}}},
+      {op: "add", path: "/spec/template/spec/containers/0/env/-",
+       value: {name: "PCIDB_PATH", value: "/run/dranet-vfio/pci.ids"}}
+    ] + ([
+      {mountPath: "/run/dranet-vfio", subPath: ""},
+      {mountPath: "/sys/class/net", subPath: "net"},
+      {mountPath: "/sys/bus/pci/devices", subPath: "pci"},
+      {mountPath: "/sys/bus/pci/drivers", subPath: "drivers"},
+      {mountPath: "/sys/kernel/iommu_groups", subPath: "iommu_groups"},
+      {mountPath: "/sys/devices", subPath: "devices"}
+    ] | map({op: "add", path: "/spec/template/spec/containers/0/volumeMounts/-",
+             value: (. + {name: "vfio-fixture", readOnly: true})}))')
+  kubectl patch daemonset dranet -n kube-system --type=json -p "$patch"
+  kubectl delete pods -n kube-system -l k8s-app=dranet --field-selector "spec.nodeName=$PCI_TEST_NODE" --wait=true
+
+  # dra.net/vfio is published only when true, and the PCI bus ID is never a
+  # ResourceSlice attribute.
+  run wait_for_pci_topology '
+    [.[] | select(.name == "pci-0000-ee-00-0")] as $eligible |
+    [.[] | select(.name == "pci-0000-ee-00-1")] as $blocked |
+    ($eligible | length) == 1 and ($blocked | length) == 1 and
+    $eligible[0].attributes["dra.net/vfio"].bool == true and
+    ($blocked[0].attributes | has("dra.net/vfio") | not) and
+    all($eligible[], $blocked[]; .attributes | has("resource.kubernetes.io/pciBusID") | not)'
+  assert_success
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/deviceclass.yaml
+
+  # The has() selector allocates the eligible function. Kind has no IOMMU, so
+  # the rebind fails on the read-only fixture, after the function was checked.
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim_vfio_eligible_vfio.yaml
+  run wait_for_claim_prepare_failure vfio-eligible-vfio "bind 0000:ee:00.0 to vfio-pci"
+  assert_success
+  kubectl delete -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim_vfio_eligible_vfio.yaml --wait=true
+
+  # A Pod reads the PCI bus ID of the function from the KEP-5304 metadata file.
+  kubectl apply -f "$BATS_TEST_DIRNAME"/../tests/manifests/resourceclaim_vfio_eligible.yaml
+  wait_for_ready_pods app=pod-vfio-eligible 60s
+  run bash -c "kubectl exec pod-vfio-eligible -- cat /var/run/kubernetes.io/dra-device-attributes/resourceclaims/vfio-eligible/nic/dra.net-metadata.json |
+    jq -se '.[0].requests[0].devices[0].attributes[\"resource.kubernetes.io/pciBusID\"].string == \"0000:ee:00.0\"'"
+  assert_success
 }

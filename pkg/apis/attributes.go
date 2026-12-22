@@ -48,4 +48,8 @@ const (
 	AttrVirtual    = AttrPrefix + "/" + "virtual"
 	AttrRDMA       = AttrPrefix + "/" + "rdma"
 	AttrRDMADevice = AttrPrefix + "/" + "rdmaDevice"
+	// Published, always true, only on a PCI function that can be bound to
+	// vfio-pci without affecting other devices or the node's own
+	// connectivity.
+	AttrVFIO = AttrPrefix + "/" + "vfio"
 )
