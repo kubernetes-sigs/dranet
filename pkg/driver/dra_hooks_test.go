@@ -2159,6 +2159,85 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 			},
 		},
 		{
+			name: "config for a subrequest wins over an earlier config for its main request",
+			claim: &resourcev1.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{UID: "claim-uid-subrequest-precise", Namespace: "default", Name: "claim-subrequest"},
+				Status: resourcev1.ResourceClaimStatus{
+					ReservedFor: []resourcev1.ResourceClaimConsumerReference{
+						{APIGroup: "", Resource: "pods", Name: "test-pod", UID: "pod-claim-uid-subrequest-precise"},
+					},
+					Allocation: &resourcev1.AllocationResult{
+						Devices: resourcev1.DeviceAllocationResult{
+							Results: []resourcev1.DeviceRequestAllocationResult{
+								// The allocation result names the chosen subrequest.
+								{Driver: testDriverName, Device: "net-dev-0", Request: "nic/dummy"},
+							},
+							Config: []resourcev1.DeviceAllocationConfiguration{
+								{
+									Source:   resourcev1.AllocationConfigSourceClaim,
+									Requests: nil,
+									DeviceConfiguration: resourcev1.DeviceConfiguration{
+										Opaque: &resourcev1.OpaqueDeviceConfiguration{
+											Driver:     testDriverName,
+											Parameters: runtime.RawExtension{Raw: []byte(`{"interface":{"name":"eth97"}}`)},
+										},
+									},
+								},
+								{
+									Source:   resourcev1.AllocationConfigSourceClaim,
+									Requests: []string{"nic"},
+									DeviceConfiguration: resourcev1.DeviceConfiguration{
+										Opaque: &resourcev1.OpaqueDeviceConfiguration{
+											Driver:     testDriverName,
+											Parameters: runtime.RawExtension{Raw: []byte(`{"interface":{"name":"eth98"}}`)},
+										},
+									},
+								},
+								{
+									Source:   resourcev1.AllocationConfigSourceClaim,
+									Requests: []string{"nic/dummy"},
+									DeviceConfiguration: resourcev1.DeviceConfiguration{
+										Opaque: &resourcev1.OpaqueDeviceConfiguration{
+											Driver:     testDriverName,
+											Parameters: runtime.RawExtension{Raw: []byte(`{"interface":{"name":"eth99"}}`)},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			setupDB: func(db *fakeInventoryDB) {
+				db.IsIBOnlyDeviceFunc = func(deviceName string) bool { return false }
+				db.GetNetInterfaceNameFunc = func(deviceName string) (string, error) { return "dummy0", nil }
+				db.GetDeviceFunc = func(deviceName string) (resourcev1.Device, bool) {
+					return resourcev1.Device{Name: deviceName}, true
+				}
+			},
+			wantPodConfig: &PodConfig{
+				DeviceConfigs: map[string]DeviceConfig{
+					"net-dev-0": {
+						Claim: types.NamespacedName{
+							Namespace: "default",
+							Name:      "claim-subrequest",
+						},
+						DeviceSnapshot: &resourcev1.Device{Name: "net-dev-0"},
+						NetworkInterfaceConfigInHost: apis.NetworkConfig{
+							Interface: apis.InterfaceConfig{
+								Name: "dummy0",
+							},
+						},
+						NetworkInterfaceConfigInPod: apis.NetworkConfig{
+							Interface: apis.InterfaceConfig{
+								Name: "eth99",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name: "provider-selected subinterface rejects a user hardwareAddr",
 			claim: &resourcev1.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{UID: "claim-uid-subif-hwaddr", Namespace: "default", Name: "claim-subif-hwaddr"},
@@ -2710,5 +2789,23 @@ func TestConfigAppliesToRequest(t *testing.T) {
 				t.Errorf("configAppliesToRequest(%v, %q) = %v, want %v", tt.configRequests, tt.resultRequest, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestConfigsByPrecision(t *testing.T) {
+	configs := []resourcev1.DeviceAllocationConfiguration{
+		{Requests: nil},                   // 0: all requests
+		{Requests: []string{"nic"}},       // 1: main request
+		{Requests: []string{"other"}},     // 2: does not apply
+		{Requests: []string{"nic/dummy"}}, // 3: the subrequest
+		{Requests: []string{"nic"}},       // 4: main request
+	}
+	got := configsByPrecision(configs, "nic/dummy")
+	want := []resourcev1.DeviceAllocationConfiguration{configs[3], configs[1], configs[4], configs[0], configs[2]}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("configsByPrecision() mismatch (-want +got):\n%s", diff)
+	}
+	if configs[0].Requests != nil || configs[3].Requests[0] != "nic/dummy" {
+		t.Errorf("configsByPrecision() modified its input: %v", configs)
 	}
 }

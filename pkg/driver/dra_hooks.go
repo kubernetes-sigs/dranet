@@ -275,7 +275,8 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 	requestName := result.Request
 	userConf := &apis.NetworkConfig{}
 	var configErrors []error
-	for _, config := range claim.Status.Allocation.Devices.Config {
+	// If several configs apply to this device, the most precise one wins.
+	for _, config := range configsByPrecision(claim.Status.Allocation.Devices.Config, requestName) {
 		// Check there is a config associated to this device
 		if config.Opaque == nil ||
 			config.Opaque.Driver != np.driverName ||
@@ -805,19 +806,45 @@ func clearStaleRouteSources(routes []apis.RouteConfig, addresses []string) {
 	}
 }
 
+// configPrecision reports how precisely a claim config targets the device
+// allocated for request, or 0 if it does not apply. With prioritized lists
+// (firstAvailable) the allocation result names the chosen subrequest as
+// <request>/<subrequest>, and a config that names only the main request
+// applies to all of its subrequests. From most to least precise: a config that
+// names the request itself, one that names its main request, and one that
+// applies to all requests.
+func configPrecision(config resourceapi.DeviceAllocationConfiguration, request string) int {
+	switch {
+	case slices.Contains(config.Requests, request):
+		return 3
+	case slices.Contains(config.Requests, resourceclaim.BaseRequestRef(request)):
+		return 2
+	case len(config.Requests) == 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// configAppliesToRequest reports whether a claim config applies to the device
+// allocated for request.
+func configAppliesToRequest(config resourceapi.DeviceAllocationConfiguration, request string) bool {
+	return configPrecision(config, request) > 0
+}
+
+// configsByPrecision returns a copy of configs ordered from the most to the
+// least precise match for request, keeping the order of equally precise ones.
+func configsByPrecision(configs []resourceapi.DeviceAllocationConfiguration, request string) []resourceapi.DeviceAllocationConfiguration {
+	sorted := slices.Clone(configs)
+	slices.SortStableFunc(sorted, func(a, b resourceapi.DeviceAllocationConfiguration) int {
+		return configPrecision(b, request) - configPrecision(a, request)
+	})
+	return sorted
+}
+
 // getDeviceNetworkConfig merges the user configuration with the cloud provider configuration and resolves the dynamic profile.
 // User configuration always takes precedence in case of conflicts.
 // The merged result is defaulted and validated before it is returned.
-// configAppliesToRequest reports whether a claim config applies to the device
-// allocated for request. With prioritized lists (firstAvailable) the allocation
-// result names the chosen subrequest as <request>/<subrequest>, and a config
-// that names only the main request applies to all of its subrequests.
-func configAppliesToRequest(config resourceapi.DeviceAllocationConfiguration, request string) bool {
-	return len(config.Requests) == 0 ||
-		slices.Contains(config.Requests, request) ||
-		slices.Contains(config.Requests, resourceclaim.BaseRequestRef(request))
-}
-
 func (np *NetworkDriver) getDeviceNetworkConfig(device string, claim *resourceapi.ResourceClaim, userConf *apis.NetworkConfig) (*apis.NetworkConfig, error) {
 	cloudConf, ok := np.netdb.GetDeviceConfig(device)
 	if ok && cloudConf != nil {
