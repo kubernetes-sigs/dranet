@@ -1077,6 +1077,20 @@ EOF
   done
   [ "$cleaned" = "true" ]
 
+  # Remove dummy0 from worker and wait for its ResourceSlice to drop it so the
+  # template claim below can only match dummy0 on worker2.
+  docker exec "$CLUSTER_NAME"-worker bash -c "ip link del dummy0"
+  local removed=false
+  local worker_devices
+  for _ in $(seq 1 15); do
+    if worker_devices=$(kubectl get resourceslices --field-selector "spec.nodeName=${CLUSTER_NAME}-worker" -o jsonpath='{.items[*].spec.devices[*].name}') && ! grep -qw dummy0 <<< "$worker_devices"; then
+      removed=true
+      break
+    fi
+    sleep 1
+  done
+  [ "$removed" = "true" ]
+
   # Verify ResourceClaimTemplate metadata path layout as well.
   docker exec "$CLUSTER_NAME"-worker2 bash -c "ip link add dummy0 type dummy"
   docker exec "$CLUSTER_NAME"-worker2 bash -c "ip addr add 169.254.169.14/32 dev dummy0"
