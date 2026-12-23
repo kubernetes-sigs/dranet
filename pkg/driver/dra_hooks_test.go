@@ -1824,6 +1824,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 						RDMADevice: RDMAConfig{
 							LinkDev: "fake_mlx5_0",
 						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-0",
+							ClaimUID: "claim-uid-ib-single",
+						},
 					},
 				},
 			},
@@ -1874,6 +1878,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 						RDMADevice: RDMAConfig{
 							LinkDev: "fake_mlx5_0",
 						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-0",
+							ClaimUID: "claim-uid-ib-multi",
+						},
 					},
 					"ib-dev-1": {
 						Claim: types.NamespacedName{
@@ -1883,6 +1891,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 						DeviceSnapshot: &resourcev1.Device{Name: "ib-dev-1"},
 						RDMADevice: RDMAConfig{
 							LinkDev: "fake_mlx5_1",
+						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-1",
+							ClaimUID: "claim-uid-ib-multi",
 						},
 					},
 				},
@@ -1932,6 +1944,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 							Interface: apis.InterfaceConfig{
 								Name: "dummy0",
 							},
+						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-0",
+							ClaimUID: "claim-uid-net-single",
 						},
 					},
 				},
@@ -2096,6 +2112,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 								// block the provider left unset is populated.
 								IPVlan: &apis.IPVlanConfig{Mode: apis.IPVlanModeL2, Flag: apis.IPVlanFlagBridge},
 							},
+						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-0",
+							ClaimUID: "claim-uid-subif-unnum",
 						},
 					},
 				},
@@ -2484,6 +2504,10 @@ func testPrepareResourceClaim_Namespaced(t *testing.T) {
 							Rules: []apis.RuleConfig{
 								{Source: "10.24.3.5/32", Table: 1100, Priority: apis.SourceRoutingRulePriority},
 							},
+						},
+						Metadata: &DeviceMetadata{
+							Request:  "req-0",
+							ClaimUID: "claim-uid-subif-implicit",
 						},
 					},
 				},

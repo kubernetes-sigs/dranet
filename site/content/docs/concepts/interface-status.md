@@ -91,3 +91,12 @@ status:
   - name: pod3
     resource: pods
 ```
+
+### In-Container Device Metadata (KEP-5304)
+
+In addition to `ResourceClaim.status.devices`, DRANET exposes allocated device metadata directly inside workload containers following the [KEP-5304](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/5304-dra-device-attributes-downward-api/README.md) (`metadata.resource.k8s.io`) file format and directory layout. DRANET mounts these files read-only via NRI without requiring CDI:
+
+* **Direct `ResourceClaim`**: `/var/run/kubernetes.io/dra-device-attributes/resourceclaims/<claimName>/<requestName>/dra.net-metadata.json`
+* **`ResourceClaimTemplate`**: `/var/run/kubernetes.io/dra-device-attributes/resourceclaimtemplates/<podClaimName>/<requestName>/dra.net-metadata.json`
+
+Each file is a multi-version JSON stream (`metadata.resource.k8s.io/v1beta1` followed by `metadata.resource.k8s.io/v1alpha1`) readable by standard consumers such as `k8s.io/dynamic-resource-allocation/devicemetadata`. It includes the device's `ResourceSlice` attributes (including a derived `resource.kubernetes.io/pciBusID` attribute for PCI devices when space permits) and live `networkData` written during `RunPodSandbox` before containers start. Because each driver writes its own `<driverName>-metadata.json` file, DRANET's NRI mounts coexist cleanly with CDI-mounted metadata files from other DRA drivers in the same request directory.
