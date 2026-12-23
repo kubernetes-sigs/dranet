@@ -78,6 +78,9 @@ seconds to show requests that come close. The full list of buckets is `0.01`,
 `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `1.5`, `2`, `3`, `5`, `10` and
 `30` seconds.
 
+To check the effective timeout and verify changes on a node, see
+[Troubleshoot NRI Request Timeouts](/docs/user/nri-request-timeouts/).
+
 ### Published devices
 
 DRANET scans the node for network devices and publishes them in a
