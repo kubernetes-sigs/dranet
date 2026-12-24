@@ -160,36 +160,36 @@ func restoreHostLinkState(hostDev netlink.Link) error {
 // other attributes of the request, like the MTU or the name, so a request that
 // fails on one of those can leave the device in the Pod namespace under its
 // host name or under the requested name.
-func recoverFailedMove(hostDev netlink.Link, containerNs netns.NsHandle, containerNsPath string, ifName string, requestedHardwareAddr net.HardwareAddr) error {
-	hostIfName := hostDev.Attrs().Name
-	if link, err := nlwrap.LinkByName(hostIfName); err == nil && link.Attrs().Index == hostDev.Attrs().Index {
-		return restoreHostLinkState(hostDev)
+func recoverFailedMove(origHostLink netlink.Link, containerNs netns.NsHandle, containerNsPath string, requestedIfName string, requestedHardwareAddr net.HardwareAddr) error {
+	hostIfName := origHostLink.Attrs().Name
+	if hostLink, err := nlwrap.LinkByName(hostIfName); err == nil && hostLink.Attrs().Index == origHostLink.Attrs().Index {
+		return restoreHostLinkState(origHostLink)
 	}
 
 	nhNs, err := nlwrap.NewHandleAt(containerNs)
 	if err != nil {
 		return fmt.Errorf("could not get netlink handle in container namespace %s: %w", containerNsPath, err)
 	}
-	podName := ""
-	for _, name := range []string{hostIfName, ifName} {
-		link, err := nhNs.LinkByName(name)
+	movedIfName := ""
+	for _, candidateName := range []string{hostIfName, requestedIfName} {
+		nsLink, err := nhNs.LinkByName(candidateName)
 		if err != nil {
 			continue
 		}
 		// The Pod namespace can have its own interface with the same name, the
 		// MAC address tells which one is the device that was moved.
-		hardwareAddr := link.Attrs().HardwareAddr
-		if bytes.Equal(hardwareAddr, hostDev.Attrs().HardwareAddr) ||
-			(requestedHardwareAddr != nil && bytes.Equal(hardwareAddr, requestedHardwareAddr)) {
-			podName = name
+		nsHardwareAddr := nsLink.Attrs().HardwareAddr
+		if bytes.Equal(nsHardwareAddr, origHostLink.Attrs().HardwareAddr) ||
+			(requestedHardwareAddr != nil && bytes.Equal(nsHardwareAddr, requestedHardwareAddr)) {
+			movedIfName = candidateName
 			break
 		}
 	}
 	nhNs.Close()
-	if podName == "" {
+	if movedIfName == "" {
 		return fmt.Errorf("interface %s not found in the host or in container namespace %s after the failed move", hostIfName, containerNsPath)
 	}
-	return nsDetachNetdevFromNS(containerNs, containerNsPath, podName, hostIfName)
+	return nsDetachNetdevFromNS(containerNs, containerNsPath, movedIfName, hostIfName)
 }
 
 func setupNetdevInNS(containerNs netns.NsHandle, containerNsPath string, ifName string, interfaceConfig apis.InterfaceConfig) (*resourceapi.NetworkDeviceData, error) {
