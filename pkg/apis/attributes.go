@@ -48,4 +48,7 @@ const (
 	AttrVirtual    = AttrPrefix + "/" + "virtual"
 	AttrRDMA       = AttrPrefix + "/" + "rdma"
 	AttrRDMADevice = AttrPrefix + "/" + "rdmaDevice"
+	// Unset, not false, when the membership is unknown. Selectors have to check
+	// has() first: a missing attribute is a CEL error that aborts the allocation.
+	AttrBondMember = AttrPrefix + "/" + "bondMember"
 )
