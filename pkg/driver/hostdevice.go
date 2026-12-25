@@ -45,6 +45,12 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		return nil, fmt.Errorf("acceptRA requires an MTU of at least %d, but %s has MTU %d and the claim sets no mtu", apis.MinIPv6MTU, hostIfName, hostDev.Attrs().MTU)
 	}
 
+	// The port can join a bond after the scan or the allocation, so check the
+	// live master before the link is touched.
+	if err := rejectBondMember(hostDev); err != nil {
+		return nil, err
+	}
+
 	// Devices can be renamed only when down
 	if err = netlink.LinkSetDown(hostDev); err != nil {
 		return nil, fmt.Errorf("failed to set %q down: %w", hostIfName, err)
@@ -134,6 +140,24 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		return nil, errors.Join(err, nsDetachNetdevFromNS(containerNs, containerNsPAth, ifName, hostIfName))
 	}
 	return networkData, nil
+}
+
+// rejectBondMember returns an error if the interface is currently a member of a
+// bond. Setting a member down reduces the bandwidth or the redundancy of the
+// bond on the host, even if the move to the Pod fails afterwards.
+func rejectBondMember(hostDev netlink.Link) error {
+	attrs := hostDev.Attrs()
+	if attrs.MasterIndex == 0 {
+		return nil
+	}
+	master, err := netlink.LinkByIndex(attrs.MasterIndex)
+	if err != nil {
+		return fmt.Errorf("failed to get the master (index %d) of interface %s: %w", attrs.MasterIndex, attrs.Name, err)
+	}
+	if _, ok := master.(*netlink.Bond); ok {
+		return fmt.Errorf("interface %s is a member of bond %s and can not be moved to a Pod", attrs.Name, master.Attrs().Name)
+	}
+	return nil
 }
 
 func setupNetdevInNS(containerNs netns.NsHandle, containerNsPath string, ifName string, interfaceConfig apis.InterfaceConfig) (*resourceapi.NetworkDeviceData, error) {
