@@ -17,6 +17,7 @@ limitations under the License.
 package driver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -45,15 +46,18 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		return nil, fmt.Errorf("acceptRA requires an MTU of at least %d, but %s has MTU %d and the claim sets no mtu", apis.MinIPv6MTU, hostIfName, hostDev.Attrs().MTU)
 	}
 
-	// Devices can be renamed only when down
-	if err = netlink.LinkSetDown(hostDev); err != nil {
-		return nil, fmt.Errorf("failed to set %q down: %w", hostIfName, err)
-	}
+	// Open the namespace before the device is touched so a missing namespace
+	// leaves the host device as it was.
 	containerNs, err := netns.GetFromPath(containerNsPAth)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get container network namespace %s: %w", containerNsPAth, err)
 	}
 	defer containerNs.Close()
+
+	// Devices can be renamed only when down
+	if err = netlink.LinkSetDown(hostDev); err != nil {
+		return nil, fmt.Errorf("failed to set %q down: %w", hostIfName, err)
+	}
 
 	attrs := hostDev.Attrs()
 
@@ -63,7 +67,7 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 	// Get a netlink socket in current namespace
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
-		return nil, fmt.Errorf("could not get network namespace handle: %w", err)
+		return nil, errors.Join(fmt.Errorf("could not get network namespace handle: %w", err), restoreHostLinkState(hostDev))
 	}
 	defer s.Close()
 
@@ -89,8 +93,10 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		req.AddData(mtu)
 	}
 
+	var requestedHardwareAddr net.HardwareAddr
 	if interfaceConfig.HardwareAddr != nil {
 		if hardwareAddr, err := net.ParseMAC(*interfaceConfig.HardwareAddr); err == nil {
+			requestedHardwareAddr = hardwareAddr
 			hwaddr := nl.NewRtAttr(unix.IFLA_ADDRESS, []byte(hardwareAddr))
 			req.AddData(hwaddr)
 		}
@@ -126,7 +132,8 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 
 	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
 	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
-		return nil, fmt.Errorf("failed to move interface %s to container namespace %s: %w", hostIfName, containerNsPAth, err)
+		moveErr := fmt.Errorf("failed to move interface %s to container namespace %s: %w", hostIfName, containerNsPAth, err)
+		return nil, errors.Join(moveErr, recoverFailedMove(hostDev, containerNs, containerNsPAth, ifName, requestedHardwareAddr))
 	}
 	networkData, err := setupNetdevInNS(containerNs, containerNsPAth, ifName, interfaceConfig)
 	if err != nil {
@@ -134,6 +141,55 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		return nil, errors.Join(err, nsDetachNetdevFromNS(containerNs, containerNsPAth, ifName, hostIfName))
 	}
 	return networkData, nil
+}
+
+// restoreHostLinkState brings a host device that was set down for the move
+// back up if it was up before.
+func restoreHostLinkState(hostDev netlink.Link) error {
+	if hostDev.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	if err := netlink.LinkSetUp(hostDev); err != nil {
+		return fmt.Errorf("failed to set %q back up: %w", hostDev.Attrs().Name, err)
+	}
+	return nil
+}
+
+// recoverFailedMove returns the device to the host after a failed move request.
+// The kernel changes the network namespace of the device before it applies the
+// other attributes of the request, like the MTU or the name, so a request that
+// fails on one of those can leave the device in the Pod namespace under its
+// host name or under the requested name.
+func recoverFailedMove(origHostLink netlink.Link, containerNs netns.NsHandle, containerNsPath string, requestedIfName string, requestedHardwareAddr net.HardwareAddr) error {
+	hostIfName := origHostLink.Attrs().Name
+	if hostLink, err := nlwrap.LinkByName(hostIfName); err == nil && hostLink.Attrs().Index == origHostLink.Attrs().Index {
+		return restoreHostLinkState(origHostLink)
+	}
+
+	nhNs, err := nlwrap.NewHandleAt(containerNs)
+	if err != nil {
+		return fmt.Errorf("could not get netlink handle in container namespace %s: %w", containerNsPath, err)
+	}
+	movedIfName := ""
+	for _, candidateName := range []string{hostIfName, requestedIfName} {
+		nsLink, err := nhNs.LinkByName(candidateName)
+		if err != nil {
+			continue
+		}
+		// The Pod namespace can have its own interface with the same name, the
+		// MAC address tells which one is the device that was moved.
+		nsHardwareAddr := nsLink.Attrs().HardwareAddr
+		if bytes.Equal(nsHardwareAddr, origHostLink.Attrs().HardwareAddr) ||
+			(requestedHardwareAddr != nil && bytes.Equal(nsHardwareAddr, requestedHardwareAddr)) {
+			movedIfName = candidateName
+			break
+		}
+	}
+	nhNs.Close()
+	if movedIfName == "" {
+		return fmt.Errorf("interface %s not found in the host or in container namespace %s after the failed move", hostIfName, containerNsPath)
+	}
+	return nsDetachNetdevFromNS(containerNs, containerNsPath, movedIfName, hostIfName)
 }
 
 func setupNetdevInNS(containerNs netns.NsHandle, containerNsPath string, ifName string, interfaceConfig apis.InterfaceConfig) (*resourceapi.NetworkDeviceData, error) {
