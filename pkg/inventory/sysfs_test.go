@@ -499,3 +499,70 @@ func TestRDMAPortLinkLayers(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVirtualPath(t *testing.T) {
+	testCases := []struct {
+		path string
+		want bool
+	}{
+		{path: "/sys/devices/virtual/net/veth0", want: true},
+		{path: "/sys/devices/virtual/net/cilium_host", want: true},
+		{path: "/sys/devices/pci0000:00/0000:00:04.0/virtio1/net/eth0", want: false},
+		{path: "/sys/class/net", want: false},
+		{path: "", want: false},
+	}
+	for _, tc := range testCases {
+		if got := isVirtualPath(tc.path); got != tc.want {
+			t.Errorf("isVirtualPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestIsVirtual(t *testing.T) {
+	syspath := t.TempDir()
+	if err := os.Symlink("/sys/devices/virtual/net/veth0", filepath.Join(syspath, "veth0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/sys/devices/pci0000:00/0000:00:04.0/net/eth0", filepath.Join(syspath, "eth0")); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isVirtual("veth0", syspath) {
+		t.Error("isVirtual(veth0) = false, want true")
+	}
+	if isVirtual("eth0", syspath) {
+		t.Error("isVirtual(eth0) = true, want false")
+	}
+}
+
+func TestPCIAddressForNetInterfacePath(t *testing.T) {
+	t.Run("valid PCI path", func(t *testing.T) {
+		got, err := pciAddressForNetInterfacePath("eth3", "/sys/devices/pci0000:8c/0000:8c:00.0/0000:91:00.0/net/eth3")
+		if err != nil {
+			t.Fatalf("pciAddressForNetInterfacePath() unexpected error: %v", err)
+		}
+		if got.String() != "0000:91:00.0" {
+			t.Errorf("pciAddressForNetInterfacePath() = %q, want %q", got.String(), "0000:91:00.0")
+		}
+	})
+
+	t.Run("virtual path returns error mentioning interface", func(t *testing.T) {
+		_, err := pciAddressForNetInterfacePath("veth0", "/sys/devices/virtual/net/veth0")
+		if err == nil {
+			t.Fatal("pciAddressForNetInterfacePath() expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), `interface "veth0"`) {
+			t.Errorf("error %q should mention interface \"veth0\"", err.Error())
+		}
+	})
+
+	t.Run("empty path returns error mentioning interface", func(t *testing.T) {
+		_, err := pciAddressForNetInterfacePath("eth0", "")
+		if err == nil {
+			t.Fatal("pciAddressForNetInterfacePath() expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), `interface "eth0"`) {
+			t.Errorf("error %q should mention interface \"eth0\"", err.Error())
+		}
+	})
+}

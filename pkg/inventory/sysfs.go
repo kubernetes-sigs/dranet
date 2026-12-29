@@ -61,12 +61,18 @@ func realpath(ifName string, syspath string) string {
 	return dstAbs
 }
 
+var sysVirtualPrefix = filepath.Join(sysdevPath, "virtual")
+
+// isVirtualPath reports whether a resolved sysfs device path refers to a
+// virtual network interface (under /sys/devices/virtual).
+func isVirtualPath(sysfsPath string) bool {
+	return strings.HasPrefix(sysfsPath, sysVirtualPrefix)
+}
+
 // $ realpath /sys/class/net/cilium_host
 // /sys/devices/virtual/net/cilium_host
 func isVirtual(name string, syspath string) bool {
-	sysfsPath := realpath(name, syspath)
-	prefix := filepath.Join(sysdevPath, "virtual")
-	return strings.HasPrefix(sysfsPath, prefix)
+	return isVirtualPath(realpath(name, syspath))
 }
 
 func sriovTotalVFs(name string) int {
@@ -257,6 +263,16 @@ func pciAddressFromPath(path string) (*pciAddress, error) {
 	return nil, fmt.Errorf("could not find PCI address in path: %s", path)
 }
 
+// pciAddressForNetInterfacePath extracts the PCI address for a network
+// interface from its already-resolved sysfs path.
+func pciAddressForNetInterfacePath(ifName, sysfsPath string) (*pciAddress, error) {
+	address, err := pciAddressFromPath(sysfsPath)
+	if err != nil {
+		return nil, fmt.Errorf("could not find PCI address for interface %q: %w", ifName, err)
+	}
+	return address, nil
+}
+
 // pciAddressForNetInterface finds the PCI address for a given network interface name.
 func pciAddressForNetInterface(ifName string) (*pciAddress, error) {
 	// First, find the absolute path of the device in the sysfs, which typically
@@ -265,12 +281,7 @@ func pciAddressForNetInterface(ifName string) (*pciAddress, error) {
 	// Then, use pciAddressFromPath() to traverse the path upwards, checking
 	// each component to find the first one that matches the format of a PCI
 	// address.
-	sysfsPath := realpath(ifName, sysnetPath)
-	address, err := pciAddressFromPath(sysfsPath)
-	if err != nil {
-		return nil, fmt.Errorf("could not find PCI address for interface %q: %w", ifName, err)
-	}
-	return address, nil
+	return pciAddressForNetInterfacePath(ifName, realpath(ifName, sysnetPath))
 }
 
 const (
