@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -2628,5 +2630,104 @@ func TestPrepareResourceClaimsGatedWhenNRIDisconnected(t *testing.T) {
 	}
 	if res["claim-uid-1"].Err != nil {
 		t.Fatalf("unexpected per-claim error: %v", res["claim-uid-1"].Err)
+	}
+}
+
+func TestPrepareResourceClaimDoesNotLeakFDs(t *testing.T) {
+	userns.Run(t, testPrepareResourceClaimDoesNotLeakFDs_Namespaced, syscall.CLONE_NEWNET)
+}
+
+func testPrepareResourceClaimDoesNotLeakFDs_Namespaced(t *testing.T) {
+	ctx := t.Context()
+	const testDriverName = "test.driver"
+
+	la := netlink.NewLinkAttrs()
+	la.Name = "dummy0"
+	dummy := &netlink.Dummy{LinkAttrs: la}
+	if err := netlink.LinkAdd(dummy); err != nil && !strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("failed to create dummy interface: %v", err)
+	}
+
+	fakeDB := newFakeInventoryDB()
+	fakeDB.GetNetInterfaceNameFunc = func(deviceName string) (string, error) {
+		if deviceName == "net-dev-0" {
+			return "dummy0", nil
+		}
+		return "", fmt.Errorf("device %s not found", deviceName)
+	}
+	fakeDB.GetDeviceFunc = func(deviceName string) (resourcev1.Device, bool) {
+		if deviceName == "net-dev-0" {
+			return resourcev1.Device{Name: deviceName}, true
+		}
+		return resourcev1.Device{}, false
+	}
+
+	np := &NetworkDriver{
+		netdb:          fakeDB,
+		driverName:     testDriverName,
+		podConfigStore: mustNewPodConfigStore(),
+		eventRecorder:  record.NewFakeRecorder(100),
+	}
+
+	makeClaim := func(i int, deviceName string) *resourcev1.ResourceClaim {
+		return &resourcev1.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       types.UID(fmt.Sprintf("claim-uid-%s-%d", deviceName, i)),
+				Namespace: "default",
+				Name:      fmt.Sprintf("claim-%s-%d", deviceName, i),
+			},
+			Status: resourcev1.ResourceClaimStatus{
+				ReservedFor: []resourcev1.ResourceClaimConsumerReference{
+					{
+						Resource: "pods",
+						Name:     fmt.Sprintf("pod-%s-%d", deviceName, i),
+						UID:      types.UID(fmt.Sprintf("pod-uid-%s-%d", deviceName, i)),
+					},
+				},
+				Allocation: &resourcev1.AllocationResult{
+					Devices: resourcev1.DeviceAllocationResult{
+						Results: []resourcev1.DeviceRequestAllocationResult{
+							{Driver: testDriverName, Device: deviceName, Request: "req-0"},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	countOpenFDs := func(t *testing.T) int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("failed to read /proc/self/fd: %v", err)
+		}
+		return len(entries)
+	}
+
+	// Warm up any one-time initialization before recording the baseline FD count.
+	if res := np.prepareResourceClaim(ctx, makeClaim(0, "net-dev-0")); res.Err != nil {
+		t.Fatalf("warmup prepareResourceClaim failed: %v", res.Err)
+	}
+
+	// Disable GC across the loop so os.File finalizers on netlink sockets cannot
+	// mask missing Close() calls.
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	beforeFDs := countOpenFDs(t)
+	const iterations = 50
+	for i := 1; i <= iterations; i++ {
+		if res := np.prepareResourceClaim(ctx, makeClaim(i, "net-dev-0")); res.Err != nil {
+			t.Fatalf("iteration %d prepareResourceClaim failed: %v", i, res.Err)
+		}
+		if res := np.prepareResourceClaim(ctx, makeClaim(i, "missing-dev")); res.Err == nil {
+			t.Fatalf("iteration %d expected error for missing device, got nil", i)
+		}
+	}
+	afterFDs := countOpenFDs(t)
+
+	if afterFDs > beforeFDs {
+		t.Fatalf("open file descriptors grew from %d to %d after %d prepareResourceClaim calls (leaked %d FDs)",
+			beforeFDs, afterFDs, iterations*2, afterFDs-beforeFDs)
 	}
 }
