@@ -58,6 +58,9 @@ helm install -n kube-system dranet oci://registry.k8s.io/networking/charts/drane
 
 To set options of a cloud provider with `--cloud-provider-options`, see [Cloud provider options](https://github.com/kubernetes-sigs/dranet/blob/main/deployments/helm/dranet/README.md#cloud-provider-options) in the Helm chart README.
 
+If a multi-interface Pod times out during sandbox setup or starts without its
+claimed interfaces, see [Troubleshoot NRI Request Timeouts](/docs/user/nri-request-timeouts/).
+
 ### How to use it
 
 Once the Kubernetes Network Driver is running you can see the list of Network Interfaces and its attributes published by the drivers using `kubectl get resourceslices -o yaml`:
