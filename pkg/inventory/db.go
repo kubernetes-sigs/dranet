@@ -113,6 +113,9 @@ type DB struct {
 	// deviceAttributeMachineModifiers is used to redirect the upstream
 	// topology helpers to a synthetic sysfs in unit tests.
 	deviceAttributeMachineModifiers []deviceattribute.MachineModifier
+	// vfioSysRoot is the sysfs root used to evaluate dra.net/vfio, so unit
+	// tests can point it at a synthetic tree.
+	vfioSysRoot string
 }
 
 // hostDevice is the published Device plus node-local facts the driver needs
@@ -193,6 +196,7 @@ func New(opts ...Option) *DB {
 		rescanCh:          make(chan struct{}, 1),
 		maxPollInterval:   defaultMaxPollInterval,
 		moveIBInterfaces:  true,
+		vfioSysRoot:       SysfsRoot,
 	}
 	for _, o := range opts {
 		o(db)
@@ -1040,6 +1044,10 @@ func (db *DB) addPCIAttributes(devices []hostDevice, pciInfo *ghw.PCIInfo) []hos
 			} else {
 				devices[i].Attributes[pcieRootAttr.Name] = pcieRootAttr.Value
 			}
+		}
+
+		if isDirectPCI {
+			db.addVFIOAttributes(&devices[i], pciAddr)
 		}
 
 		pciDev, inGhw := pciMap[normalizedAddr]

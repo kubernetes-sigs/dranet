@@ -47,6 +47,7 @@ func MergeNetworkConfig(user, cloud *NetworkConfig) *NetworkConfig {
 		Rules:     deduplicateRules(append(slices.Clone(cloud.Rules), user.Rules...)),
 		Neighbors: deduplicateNeighbors(append(slices.Clone(cloud.Neighbors), user.Neighbors...)),
 		Ethtool:   mergeEthtool(user.Ethtool, cloud.Ethtool),
+		VFIO:      overridePtr(user.VFIO, cloud.VFIO),
 	}
 
 	// Drop the meaningless IPVLAN config if the resolved type is not ipvlan.

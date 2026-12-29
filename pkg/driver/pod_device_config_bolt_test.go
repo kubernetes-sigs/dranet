@@ -243,6 +243,41 @@ func TestPodConfigStore_DeletePodCheckpoints(t *testing.T) {
 	}
 }
 
+// TestPodConfigStore_DeleteClaimKeepsOtherClaimsCheckpointed verifies that
+// DeleteClaim removes only the devices of that claim from the checkpoint, so
+// the unprepare of the Pod's other claim still finds its devices after a
+// restart, and that the Pod is removed with its last device.
+func TestPodConfigStore_DeleteClaimKeepsOtherClaimsCheckpointed(t *testing.T) {
+	store, cp := newTestStoreWithBolt(t)
+	claimA := types.NamespacedName{Namespace: "ns", Name: "a"}
+	claimB := types.NamespacedName{Namespace: "ns", Name: "b"}
+	store.SetDeviceConfig("pod-1", "eth0", DeviceConfig{Claim: claimA})
+	store.SetDeviceConfig("pod-1", "eth1", DeviceConfig{Claim: claimB})
+
+	if diff := cmp.Diff([]types.UID{"pod-1"}, store.DeleteClaim(claimA)); diff != "" {
+		t.Errorf("DeleteClaim(a) mismatch (-want +got):\n%s", diff)
+	}
+	data, err := cp.GetOrCreate()
+	if err != nil {
+		t.Fatalf("GetOrCreate() error: %v", err)
+	}
+	if diff := cmp.Diff(map[string]DeviceConfig{"eth1": {Claim: claimB}}, data["pod-1"]); diff != "" {
+		t.Errorf("checkpoint of pod-1 after DeleteClaim(a) mismatch (-want +got):\n%s", diff)
+	}
+
+	store.DeleteClaim(claimB)
+	data, err = cp.GetOrCreate()
+	if err != nil {
+		t.Fatalf("GetOrCreate() error: %v", err)
+	}
+	if _, ok := data["pod-1"]; ok {
+		t.Errorf("pod-1 is still checkpointed after the last claim was deleted")
+	}
+	if _, ok := store.GetPodConfig("pod-1"); ok {
+		t.Errorf("pod-1 is still in the store after the last claim was deleted")
+	}
+}
+
 func TestPodConfigStore_ThreadSafetyWithBolt(t *testing.T) {
 	store, _ := newTestStoreWithBolt(t)
 	numGoroutines := 50
