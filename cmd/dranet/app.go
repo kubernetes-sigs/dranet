@@ -28,11 +28,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/ext"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/time/rate"
 	"sigs.k8s.io/dranet/internal/node"
@@ -42,6 +44,7 @@ import (
 	"sigs.k8s.io/dranet/pkg/driver"
 	"sigs.k8s.io/dranet/pkg/features"
 	"sigs.k8s.io/dranet/pkg/inventory"
+	"sigs.k8s.io/dranet/pkg/metrics"
 	"sigs.k8s.io/dranet/pkg/pcidb"
 
 	resourcev1 "k8s.io/api/resource/v1"
@@ -235,6 +238,11 @@ func main() {
 		}
 	}()
 	opts = append(opts, driver.WithInventory(db))
+	var pfcReader metrics.PFCReader
+	if features.DefaultFeatureGate.Enabled(features.RDMAMetrics) {
+		pfcReader = metrics.NewEthtoolPFCReader()
+		opts = append(opts, driver.WithRDMAPFCReader(pfcReader))
+	}
 	dranet := driver.New(driverName, clientset, nodeName, store, opts...)
 
 	mux := http.NewServeMux()
@@ -243,6 +251,10 @@ func main() {
 		healthChecker{name: "nri", check: dranet.CheckNRI},
 	)
 	mux.Handle("/metrics", promhttp.Handler())
+	var driverStarted atomic.Bool
+	if features.DefaultFeatureGate.Enabled(features.RDMAMetrics) {
+		mux.Handle("/metrics/workload", newWorkloadMetricsHandler(nodeName, store, dranet.RDMASharedMode(), nil, pfcReader, &driverStarted))
+	}
 	// Bind before the driver starts, so a port still held by the previous pod
 	// stops this process before it accepts any claim; kubelet restarts it.
 	if _, err := startMetricsServer(bindAddress, mux, func(err error) {
@@ -254,6 +266,7 @@ func main() {
 	if err := dranet.Start(ctx); err != nil {
 		klog.Fatalf("driver failed to start: %v", err)
 	}
+	driverStarted.Store(true)
 	defer dranet.Stop(cancel)
 
 	klog.Info("driver started")
@@ -356,6 +369,33 @@ func setupProviders(ctx context.Context, opts providerOptions) (cloudprovider.Cl
 	}
 
 	return cloudInst, profProv, nil
+}
+
+// newWorkloadMetricsHandler serves Pod-attributed RDMA metrics on an isolated
+// Prometheus registry so workload series never mix with driver-internal /metrics.
+// While started is non-nil and false, it returns 503 Service Unavailable so
+// scrapes cannot race initial NRI Synchronize and emit incomplete labels.
+func newWorkloadMetricsHandler(
+	nodeName string,
+	source metrics.AllocationSource,
+	rdmaSharedMode bool,
+	reader metrics.CounterReader,
+	pfcReader metrics.PFCReader,
+	started *atomic.Bool,
+) http.Handler {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(metrics.NewRDMACollector(nodeName, source, rdmaSharedMode, reader, pfcReader))
+	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+		MaxRequestsInFlight: 1,
+		Timeout:             5 * time.Second,
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if started != nil && !started.Load() {
+			http.Error(w, "driver not started", http.StatusServiceUnavailable)
+			return
+		}
+		promHandler.ServeHTTP(w, r)
+	})
 }
 
 // startMetricsServer binds addr and serves handler on it in the background.

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/dranet/pkg/apis"
+	"sigs.k8s.io/dranet/pkg/metrics"
 )
 
 // fullDeviceConfig returns a DeviceConfig with all fields populated for roundtrip
@@ -117,13 +118,35 @@ func fullDeviceConfig() DeviceConfig {
 				GID:      1000,
 			}},
 		},
+		PodMeta: &PodWorkloadMeta{
+			PodName:      "pod-1",
+			PodNamespace: "default",
+		},
+		NICMeta: &PhysicalNICMeta{
+			RDMADevice:    "mlx5_0",
+			InterfaceName: "eth1",
+			PCIAddress:    "0000:08:00.0",
+			NetdevOnHost:  true,
+			Shared:        true,
+		},
+		RDMABaseline: &metrics.RDMABaseline{
+			TxBytes:            1024,
+			RxBytes:            2048,
+			TxPackets:          10,
+			RxPackets:          20,
+			RoCERetrans:        1,
+			HasRoCERetrans:     true,
+			RxOutOfBuffer:      2,
+			HasRxOutOfBuffer:   true,
+			PFCPauseDurationUs: map[int]uint64{5: 500},
+		},
 	}
 }
 
 // goldenDeviceConfigJSON is the expected JSON output of fullDeviceConfig().
 // If TestDeviceConfigWireFormatGolden fails, either make the change backward-compatible
 // or bump checkpointSchemaVersion, add a migration, and update this golden string.
-const goldenDeviceConfigJSON = `{"claim":{"Namespace":"default","Name":"claim-1"},"deviceSnapshot":{"name":"dev0","attributes":{"dra.net/mac":{"string":"aa:bb:cc:dd:ee:ff"}}},"networkInterfaceConfigInHost":{"interface":{"name":"eth1","addresses":["192.168.1.10/24"],"hardwareAddr":"aa:bb:cc:dd:ee:ff"}},"networkInterfaceConfigInPod":{"profile":"hpc","interface":{"name":"net0","type":"IPVLAN","addressing":"DHCP","addresses":["10.0.0.5/24"],"dhcp":true,"mtu":9000,"hardwareAddr":"02:00:00:00:00:01","gsoMaxSize":65536,"groMaxSize":65536,"gsoIPv4MaxSize":65536,"groIPv4MaxSize":65536,"disableEbpfPrograms":true,"forwarding":true,"arpIgnore":1,"arpAnnounce":2,"arpNotify":true,"addrGenMode":1,"acceptRA":2,"vrf":{"name":"vrf0","table":100},"ipvlan":{"mode":"L2","flag":"Bridge"}},"routes":[{"destination":"0.0.0.0/0","gateway":"10.0.0.1","source":"10.0.0.5","scope":253,"table":100}],"rules":[{"priority":1000,"source":"10.0.0.5/32","destination":"10.1.0.0/16","table":100}],"neighbors":[{"destination":"10.0.0.1","hardwareAddr":"02:00:00:00:00:02"}],"ethtool":{"features":{"tcp-segmentation-offload":true},"privateFlags":{"my-flag":false}}},"networkInterfaceStateInPod":{"dhcpLease":{"clientIP":"10.0.0.5","clientMAC":"02:00:00:00:00:01","serverID":"10.0.0.1"}},"rdmaDevice":{"linkDev":"mlx5_0","devChars":[{"path":"/dev/infiniband/uverbs0","type":"c","major":231,"minor":192,"fileMode":438,"uid":1000,"gid":1000}]}}`
+const goldenDeviceConfigJSON = `{"claim":{"Namespace":"default","Name":"claim-1"},"deviceSnapshot":{"name":"dev0","attributes":{"dra.net/mac":{"string":"aa:bb:cc:dd:ee:ff"}}},"networkInterfaceConfigInHost":{"interface":{"name":"eth1","addresses":["192.168.1.10/24"],"hardwareAddr":"aa:bb:cc:dd:ee:ff"}},"networkInterfaceConfigInPod":{"profile":"hpc","interface":{"name":"net0","type":"IPVLAN","addressing":"DHCP","addresses":["10.0.0.5/24"],"dhcp":true,"mtu":9000,"hardwareAddr":"02:00:00:00:00:01","gsoMaxSize":65536,"groMaxSize":65536,"gsoIPv4MaxSize":65536,"groIPv4MaxSize":65536,"disableEbpfPrograms":true,"forwarding":true,"arpIgnore":1,"arpAnnounce":2,"arpNotify":true,"addrGenMode":1,"acceptRA":2,"vrf":{"name":"vrf0","table":100},"ipvlan":{"mode":"L2","flag":"Bridge"}},"routes":[{"destination":"0.0.0.0/0","gateway":"10.0.0.1","source":"10.0.0.5","scope":253,"table":100}],"rules":[{"priority":1000,"source":"10.0.0.5/32","destination":"10.1.0.0/16","table":100}],"neighbors":[{"destination":"10.0.0.1","hardwareAddr":"02:00:00:00:00:02"}],"ethtool":{"features":{"tcp-segmentation-offload":true},"privateFlags":{"my-flag":false}}},"networkInterfaceStateInPod":{"dhcpLease":{"clientIP":"10.0.0.5","clientMAC":"02:00:00:00:00:01","serverID":"10.0.0.1"}},"rdmaDevice":{"linkDev":"mlx5_0","devChars":[{"path":"/dev/infiniband/uverbs0","type":"c","major":231,"minor":192,"fileMode":438,"uid":1000,"gid":1000}]},"podMeta":{"podName":"pod-1","podNamespace":"default"},"nicMeta":{"rdmaDevice":"mlx5_0","interfaceName":"eth1","pciAddress":"0000:08:00.0","netdevOnHost":true,"shared":true},"rdmaBaseline":{"txBytes":1024,"rxBytes":2048,"txPackets":10,"rxPackets":20,"roceRetrans":1,"hasRoceRetrans":true,"rxOutOfBuffer":2,"hasRxOutOfBuffer":true,"pfcPauseDurationUs":{"5":500}}}`
 
 func openRawBolt(t *testing.T, path string) *bolt.DB {
 	t.Helper()
@@ -215,6 +238,9 @@ func TestDeviceConfigFixturePopulated(t *testing.T) {
 		"EthtoolConfig":         reflect.ValueOf(*cfg.NetworkInterfaceConfigInPod.Ethtool),
 		"NetworkInterfaceState": reflect.ValueOf(*cfg.NetworkInterfaceStateInPod),
 		"DHCPLeaseRecord":       reflect.ValueOf(*cfg.NetworkInterfaceStateInPod.DHCPLease),
+		"PodWorkloadMeta":       reflect.ValueOf(*cfg.PodMeta),
+		"PhysicalNICMeta":       reflect.ValueOf(*cfg.NICMeta),
+		"RDMABaseline":          reflect.ValueOf(*cfg.RDMABaseline),
 	} {
 		for i := 0; i < v.NumField(); i++ {
 			field := v.Type().Field(i)

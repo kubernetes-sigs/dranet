@@ -31,7 +31,29 @@ import (
 	resourceapply "k8s.io/client-go/applyconfigurations/resource/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
+	"sigs.k8s.io/dranet/pkg/apis"
+	"sigs.k8s.io/dranet/pkg/features"
+	"sigs.k8s.io/dranet/pkg/metrics"
 )
+
+// workloadLabelKeys defines the precedence order for extracting a higher-level
+// workload name from Pod labels during NRI hooks.
+var workloadLabelKeys = []string{
+	"jobset.sigs.k8s.io/jobset-name",
+	"leaderworkerset.sigs.k8s.io/name",
+	"batch.kubernetes.io/job-name",
+	"app.kubernetes.io/name",
+	"app",
+}
+
+func extractWorkloadName(labels map[string]string) string {
+	for _, k := range workloadLabelKeys {
+		if v := labels[k]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 // NRI hooks into the container runtime, the lifecycle of the Pod seen here is local to the runtime
 // and is not the same as the Pod lifecycle for kubernetes, per example, a Pod that can fail to start
@@ -44,23 +66,101 @@ func (np *NetworkDriver) Synchronize(ctx context.Context, pods []*api.PodSandbox
 	logger := klog.FromContext(ctx)
 	logger.Info("Synchronized state with the runtime", "pods", len(pods), "containers", len(containers))
 
-	// livePodNetNs map tracks live pods by UID and their network namespace paths.
-	livePodNetNs := make(map[types.UID]string)
+	// livePods tracks live pods by UID so NetNS (and WorkloadName when
+	// RDMAMetrics is enabled) can be rebuilt in memory.
+	livePods := make(map[types.UID]*api.PodSandbox, len(pods))
 	for _, pod := range pods {
 		podLogger := klog.LoggerWithValues(logger, "pod", klog.KRef(pod.Namespace, pod.Name), "podUID", pod.Uid)
 		podLogger.Info("Synchronize Pod")
 		podLogger.V(2).Info("Pod network details", "netns", getNetworkNamespace(pod), "ips", pod.GetIps())
-		livePodNetNs[types.UID(pod.Uid)] = getNetworkNamespace(pod)
+		livePods[types.UID(pod.Uid)] = pod
 	}
 
-	// Process stored pods: update NetNS for live pods.
+	rdmaMetricsEnabled := features.DefaultFeatureGate.Enabled(features.RDMAMetrics)
+
+	// Process stored pods: update NetNS for live pods, and when RDMAMetrics is
+	// enabled, restore WorkloadName and backfill missing baselines on upgrade.
 	for _, storedUID := range np.podConfigStore.ListPods() {
-		if ns, isLive := livePodNetNs[storedUID]; isLive {
-			np.podConfigStore.SetPodNetNs(storedUID, ns)
+		pod, isLive := livePods[storedUID]
+		if !isLive {
+			continue
+		}
+		ns := getNetworkNamespace(pod)
+		np.podConfigStore.SetPodNetNs(storedUID, ns)
+		if !rdmaMetricsEnabled {
+			continue
+		}
+		np.podConfigStore.SetPodWorkloadName(storedUID, extractWorkloadName(pod.GetLabels()))
+
+		podCfg, ok := np.podConfigStore.GetPodConfig(storedUID)
+		if !ok {
+			continue
+		}
+		for devName, devCfg := range podCfg.DeviceConfigs {
+			if devCfg.RDMADevice.LinkDev == "" || devCfg.RDMABaseline != nil {
+				continue
+			}
+			np.backfillPodRDMABaseline(storedUID, pod, ns, devName, devCfg)
 		}
 	}
 
 	return nil, nil
+}
+
+func (np *NetworkDriver) backfillPodRDMABaseline(podUID types.UID, pod *api.PodSandbox, ns, devName string, devCfg DeviceConfig) {
+	rdmaDev := devCfg.RDMADevice.LinkDev
+	hostIfName := devCfg.NetworkInterfaceConfigInHost.Interface.Name
+	var snapshotPCI string
+	var shared bool
+	if devCfg.DeviceSnapshot != nil {
+		if attr, ok := devCfg.DeviceSnapshot.Attributes[apis.AttrPCIAddress]; ok && attr.StringValue != nil {
+			snapshotPCI = *attr.StringValue
+		}
+		if devCfg.DeviceSnapshot.AllowMultipleAllocations != nil && *devCfg.DeviceSnapshot.AllowMultipleAllocations {
+			shared = true
+		}
+	}
+	physIf, pciAddr := metrics.ResolvePhysicalNIC(np.sysfsRoot, hostIfName, rdmaDev, "", snapshotPCI)
+	netdevOnHost := devCfg.NetworkInterfaceConfigInPod.Interface.IsSubinterface() || (physIf != "" && physIf != hostIfName)
+	podMeta := &PodWorkloadMeta{
+		PodName:      pod.GetName(),
+		PodNamespace: pod.GetNamespace(),
+	}
+	nicMeta := &PhysicalNICMeta{
+		RDMADevice:    rdmaDev,
+		InterfaceName: physIf,
+		PCIAddress:    pciAddr,
+		NetdevOnHost:  netdevOnHost,
+		Shared:        shared,
+	}
+
+	readNS := ""
+	if !np.rdmaSharedMode {
+		readNS = ns
+	}
+	raw, err := np.getRDMACounterReader().ReadCounters(rdmaDev, readNS)
+	if err != nil {
+		klog.Warningf("Synchronize: failed to backfill RDMA baseline for pod %s/%s device %s (%s): %v",
+			pod.GetNamespace(), pod.GetName(), devName, rdmaDev, err)
+		return
+	}
+
+	var pfcUs map[int]uint64
+	if physIf != "" {
+		pfcIf, pfcNS := physIf, ""
+		if !netdevOnHost {
+			pfcNS = ns
+			if podIf := devCfg.NetworkInterfaceConfigInPod.Interface.Name; podIf != "" {
+				pfcIf = podIf
+			}
+		}
+		pfcUs, err = np.getRDMAPFCReader().ReadPFCPauseDurationUs(rdmaDev, pfcIf, pfcNS)
+		if err != nil {
+			klog.Warningf("Synchronize: failed to backfill PFC baseline for pod %s/%s interface %s (%s): %v",
+				pod.GetNamespace(), pod.GetName(), pfcIf, rdmaDev, err)
+		}
+	}
+	np.podConfigStore.BackfillRDMABaselineIfPresent(podUID, devName, podMeta, nicMeta, metrics.NewBaselineFromCounters(raw, pfcUs))
 }
 
 // CreateContainer handles container creation requests.
@@ -154,6 +254,9 @@ func (np *NetworkDriver) runPodSandbox(ctx context.Context, pod *api.PodSandbox,
 	}
 	// store the Pod network namespace in the pod config store
 	np.podConfigStore.SetPodNetNs(types.UID(pod.GetUid()), ns)
+	if features.DefaultFeatureGate.Enabled(features.RDMAMetrics) {
+		np.podConfigStore.SetPodWorkloadName(types.UID(pod.GetUid()), extractWorkloadName(pod.GetLabels()))
+	}
 
 	// Track all the status updates needed for the resource claims of the pod.
 	statusUpdates := map[types.NamespacedName]*resourceapply.ResourceClaimStatusApplyConfiguration{}
