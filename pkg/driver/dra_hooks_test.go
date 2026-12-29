@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"golang.org/x/time/rate"
 	resourcev1 "k8s.io/api/resource/v1"
 	k8sresource "k8s.io/apimachinery/pkg/api/resource"
@@ -42,6 +44,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/dranet/internal/nlwrap"
 	userns "sigs.k8s.io/dranet/internal/testutils"
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/cloudprovider"
@@ -2628,5 +2631,140 @@ func TestPrepareResourceClaimsGatedWhenNRIDisconnected(t *testing.T) {
 	}
 	if res["claim-uid-1"].Err != nil {
 		t.Fatalf("unexpected per-claim error: %v", res["claim-uid-1"].Err)
+	}
+}
+
+func mustParseIPNet(t *testing.T, cidr string) *net.IPNet {
+	t.Helper()
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("failed to parse %q: %v", cidr, err)
+	}
+	return ipNet
+}
+
+func TestGroupRulesByTable(t *testing.T) {
+	// hostRule mirrors a rule listed from the kernel: netlink starts from
+	// NewRule, so the unset suppress, goto and flow fields are -1.
+	hostRule := func(priority, table int, mutate func(*netlink.Rule)) netlink.Rule {
+		rule := netlink.NewRule()
+		rule.Priority = priority
+		rule.Table = table
+		if mutate != nil {
+			mutate(rule)
+		}
+		return *rule
+	}
+
+	tests := []struct {
+		name  string
+		rules []netlink.Rule
+		want  map[int][]apis.RuleConfig
+	}{
+		{
+			name: "source and destination rules are copied",
+			rules: []netlink.Rule{
+				hostRule(100, 100, func(r *netlink.Rule) { r.Src = mustParseIPNet(t, "10.0.1.2/32") }),
+				hostRule(101, 100, func(r *netlink.Rule) { r.Dst = mustParseIPNet(t, "192.168.0.0/16") }),
+				hostRule(102, 200, nil),
+			},
+			want: map[int][]apis.RuleConfig{
+				100: {
+					{Priority: 100, Source: "10.0.1.2/32", Table: 100},
+					{Priority: 101, Destination: "192.168.0.0/16", Table: 100},
+				},
+				200: {{Priority: 102, Table: 200}},
+			},
+		},
+		{
+			name: "main, local and table-less rules are ignored",
+			rules: []netlink.Rule{
+				hostRule(0, unix.RT_TABLE_LOCAL, nil),
+				hostRule(32766, unix.RT_TABLE_MAIN, nil),
+				hostRule(1000, 0, nil),
+			},
+			want: map[int][]apis.RuleConfig{},
+		},
+		{
+			name: "rules with selectors RuleConfig cannot carry are skipped",
+			rules: []netlink.Rule{
+				hostRule(100, 100, func(r *netlink.Rule) { r.Invert = true; r.Src = mustParseIPNet(t, "10.0.0.0/8") }),
+				hostRule(101, 100, func(r *netlink.Rule) { r.Mark = 0x2; r.Mask = ptr.To(uint32(0xffffffff)) }),
+				hostRule(102, 100, func(r *netlink.Rule) { r.IifName = "eth1" }),
+				hostRule(103, 100, func(r *netlink.Rule) { r.OifName = "eth1" }),
+				hostRule(104, 100, func(r *netlink.Rule) { r.Tos = 0x10 }),
+				hostRule(105, 100, func(r *netlink.Rule) { r.TunID = 7 }),
+				hostRule(106, 100, func(r *netlink.Rule) { r.IPProto = unix.IPPROTO_UDP }),
+				hostRule(107, 100, func(r *netlink.Rule) { r.Sport = netlink.NewRulePortRange(1000, 2000) }),
+				hostRule(108, 100, func(r *netlink.Rule) { r.Dport = netlink.NewRulePortRange(4791, 4791) }),
+				hostRule(109, 100, func(r *netlink.Rule) { r.UIDRange = netlink.NewRuleUIDRange(1000, 1000) }),
+				hostRule(110, 100, func(r *netlink.Rule) { r.Flow = 3 }),
+				hostRule(111, 100, func(r *netlink.Rule) { r.SuppressPrefixlen = 0 }),
+				hostRule(112, 100, func(r *netlink.Rule) { r.SuppressIfgroup = 1 }),
+				hostRule(113, 100, func(r *netlink.Rule) { r.Src = mustParseIPNet(t, "10.0.1.2/32") }),
+			},
+			want: map[int][]apis.RuleConfig{
+				100: {{Priority: 113, Source: "10.0.1.2/32", Table: 100}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := groupRulesByTable(tt.rules)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("groupRulesByTable() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGetRuleInfoSkipsUnsupportedSelectors(t *testing.T) {
+	userns.Run(t, testGetRuleInfoSkipsUnsupportedSelectors, syscall.CLONE_NEWNET)
+}
+
+// testGetRuleInfoSkipsUnsupportedSelectors checks the rules as the kernel
+// reports them, so the unset selectors that netlink fills in do not cause a
+// plain rule to be skipped.
+func testGetRuleInfoSkipsUnsupportedSelectors(t *testing.T) {
+	nlHandle, err := nlwrap.NewHandle()
+	if err != nil {
+		t.Fatalf("failed to create netlink handle: %v", err)
+	}
+	defer nlHandle.Close()
+
+	plain := netlink.NewRule()
+	plain.Priority = 100
+	plain.Table = 100
+	plain.Src = mustParseIPNet(t, "10.0.1.2/32")
+
+	fwmark := netlink.NewRule()
+	fwmark.Priority = 101
+	fwmark.Table = 100
+	fwmark.Mark = 0x2
+
+	inverted := netlink.NewRule()
+	inverted.Priority = 102
+	inverted.Table = 100
+	inverted.Src = mustParseIPNet(t, "10.0.0.0/8")
+	inverted.Invert = true
+
+	iif := netlink.NewRule()
+	iif.Priority = 103
+	iif.Table = 100
+	iif.IifName = "lo"
+
+	for _, rule := range []*netlink.Rule{plain, fwmark, inverted, iif} {
+		if err := nlHandle.RuleAdd(rule); err != nil {
+			t.Fatalf("failed to add rule %s: %v", rule, err)
+		}
+	}
+
+	got, err := getRuleInfo(nlHandle)
+	if err != nil {
+		t.Fatalf("getRuleInfo() failed: %v", err)
+	}
+	want := []apis.RuleConfig{{Priority: 100, Source: "10.0.1.2/32", Table: 100}}
+	if diff := cmp.Diff(want, got[100]); diff != "" {
+		t.Errorf("getRuleInfo() rules for table 100 mismatch (-want +got):\n%s", diff)
 	}
 }
