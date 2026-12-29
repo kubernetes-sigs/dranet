@@ -27,6 +27,7 @@ import (
 // A nil input is treated as an empty configuration.
 // User values, including explicit pointer zero values, override provider values.
 // Slices are combined, duplicates keep user values, and neither input is changed.
+// When both sides name a VRF and the names differ, the user VRF replaces the provider VRF.
 //
 // Every field is merged by name on purpose. The coverage tests in
 // config_merge_coverage_test.go fail when a field is not merged or is aliased.
@@ -92,6 +93,14 @@ func mergeVRF(user, cloud *VRFConfig) *VRFConfig {
 	if cloud == nil {
 		cloud = &VRFConfig{}
 	}
+	// A table belongs to its VRF name, so a different name must not inherit the
+	// provider table. Default then derives one from the user name. A claim VRF
+	// has its table from intake, so this matters for device over profile config.
+	if user.Name != "" && cloud.Name != "" && user.Name != cloud.Name {
+		cloud = &VRFConfig{}
+	}
+	// A side with no name describes the VRF that the other side names, so its
+	// table is merged like any other field.
 	return &VRFConfig{
 		Name:  firstNonEmpty(user.Name, cloud.Name),
 		Table: overridePtr(user.Table, cloud.Table),

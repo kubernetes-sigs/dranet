@@ -19,7 +19,6 @@ package apis
 import (
 	"encoding/json"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 
@@ -178,6 +177,104 @@ func TestMergeNetworkConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "provider routes with different scopes keep their order",
+			user: &NetworkConfig{
+				Routes: []RouteConfig{
+					{Destination: "0.0.0.0/0", Gateway: "10.0.0.1"},
+				},
+			},
+			cloud: &NetworkConfig{
+				Routes: []RouteConfig{
+					{Destination: "10.0.0.0/8", Gateway: "10.0.0.254"},
+					{Destination: "10.0.0.0/24", Scope: 253},
+				},
+			},
+			want: &NetworkConfig{
+				Routes: []RouteConfig{
+					{Destination: "10.0.0.0/8", Gateway: "10.0.0.254"},
+					{Destination: "10.0.0.0/24", Scope: 253},
+					{Destination: "0.0.0.0/0", Gateway: "10.0.0.1"},
+				},
+			},
+		},
+		{
+			name: "same private flag on both sides resolves to user",
+			user: &NetworkConfig{
+				Ethtool: &EthtoolConfig{
+					PrivateFlags: map[string]bool{"shared-flag": false},
+				},
+			},
+			cloud: &NetworkConfig{
+				Ethtool: &EthtoolConfig{
+					PrivateFlags: map[string]bool{"shared-flag": true, "provider-flag": true},
+				},
+			},
+			want: &NetworkConfig{
+				Ethtool: &EthtoolConfig{
+					PrivateFlags: map[string]bool{"shared-flag": false, "provider-flag": true},
+				},
+			},
+		},
+		{
+			name: "user true overrides provider false",
+			user: &NetworkConfig{
+				Interface: InterfaceConfig{
+					DHCP:                ptr.To(true),
+					DisableEBPFPrograms: ptr.To(true),
+					Forwarding:          ptr.To(true),
+					ARPNotify:           ptr.To(true),
+				},
+				Ethtool: &EthtoolConfig{
+					Features:     map[string]bool{"rx-checksum": true},
+					PrivateFlags: map[string]bool{"shared-flag": true},
+				},
+			},
+			cloud: &NetworkConfig{
+				Interface: InterfaceConfig{
+					DHCP:                ptr.To(false),
+					DisableEBPFPrograms: ptr.To(false),
+					Forwarding:          ptr.To(false),
+					ARPNotify:           ptr.To(false),
+				},
+				Ethtool: &EthtoolConfig{
+					Features:     map[string]bool{"rx-checksum": false},
+					PrivateFlags: map[string]bool{"shared-flag": false},
+				},
+			},
+			want: &NetworkConfig{
+				Interface: InterfaceConfig{
+					DHCP:                ptr.To(true),
+					DisableEBPFPrograms: ptr.To(true),
+					Forwarding:          ptr.To(true),
+					ARPNotify:           ptr.To(true),
+				},
+				Ethtool: &EthtoolConfig{
+					Features:     map[string]bool{"rx-checksum": true},
+					PrivateFlags: map[string]bool{"shared-flag": true},
+				},
+			},
+		},
+		{
+			name: "same neighbor destination on both sides resolves to user",
+			user: &NetworkConfig{
+				Neighbors: []NeighborConfig{
+					{Destination: "192.0.2.1", HardwareAddr: "02:00:00:00:00:99"},
+				},
+			},
+			cloud: &NetworkConfig{
+				Neighbors: []NeighborConfig{
+					{Destination: "192.0.2.1", HardwareAddr: "02:00:00:00:00:01"},
+					{Destination: "192.0.2.2", HardwareAddr: "02:00:00:00:00:02"},
+				},
+			},
+			want: &NetworkConfig{
+				Neighbors: []NeighborConfig{
+					{Destination: "192.0.2.2", HardwareAddr: "02:00:00:00:00:02"},
+					{Destination: "192.0.2.1", HardwareAddr: "02:00:00:00:00:99"},
+				},
+			},
+		},
+		{
 			name: "same destination in different tables is kept across user and cloud (policy routing)",
 			user: &NetworkConfig{
 				Routes: []RouteConfig{
@@ -239,6 +336,31 @@ func TestMergeNetworkConfig(t *testing.T) {
 					{Priority: 50, Source: "192.0.2.1/32", Table: 50},
 					{Priority: 100, Source: "192.0.2.2/32", Table: 100},
 					{Priority: 200, Source: "192.0.2.3/32", Table: 200},
+				},
+			},
+		},
+		{
+			name: "rules that differ in one field are all kept",
+			user: &NetworkConfig{
+				Rules: []RuleConfig{
+					{Priority: 200, Source: "192.0.2.2/32", Table: 100},
+					{Priority: 100, Source: "192.0.2.3/32", Table: 100},
+					{Priority: 100, Source: "192.0.2.2/32", Destination: "198.51.100.0/24", Table: 100},
+					{Priority: 100, Source: "192.0.2.2/32", Table: 200},
+				},
+			},
+			cloud: &NetworkConfig{
+				Rules: []RuleConfig{
+					{Priority: 100, Source: "192.0.2.2/32", Table: 100},
+				},
+			},
+			want: &NetworkConfig{
+				Rules: []RuleConfig{
+					{Priority: 100, Source: "192.0.2.2/32", Table: 100},
+					{Priority: 200, Source: "192.0.2.2/32", Table: 100},
+					{Priority: 100, Source: "192.0.2.3/32", Table: 100},
+					{Priority: 100, Source: "192.0.2.2/32", Destination: "198.51.100.0/24", Table: 100},
+					{Priority: 100, Source: "192.0.2.2/32", Table: 200},
 				},
 			},
 		},
@@ -310,11 +432,129 @@ func TestMergeNetworkConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			userBefore := cloneNetworkConfigForTest(t, tt.user)
+			cloudBefore := cloneNetworkConfigForTest(t, tt.cloud)
 			got := MergeNetworkConfig(tt.user, tt.cloud)
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("MergeNetworkConfig() mismatch (-want +got):\n%s", diff)
 			}
+			// A nil input has nothing that the merge can change.
+			if diff := cmp.Diff(userBefore, tt.user); tt.user != nil && diff != "" {
+				t.Errorf("user config changed (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(cloudBefore, tt.cloud); tt.cloud != nil && diff != "" {
+				t.Errorf("cloud config changed (-want +got):\n%s", diff)
+			}
 		})
+	}
+}
+
+// A routing table belongs to its VRF name, so a user VRF with a different name
+// must not inherit the provider table.
+//
+// A claim VRF reaches the merge with its table set, because ValidateConfig
+// defaults it. A user VRF with a name and no table is what the driver passes
+// when it merges the device config over the profile config.
+func TestMergeNetworkConfigVRF(t *testing.T) {
+	tests := []struct {
+		name  string
+		user  *VRFConfig
+		cloud *VRFConfig
+		want  *VRFConfig
+	}{
+		{
+			name:  "same name keeps the user table",
+			user:  &VRFConfig{Name: "a", Table: ptr.To(7)},
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "a", Table: ptr.To(7)},
+		},
+		{
+			name:  "same name without a user table inherits the provider table",
+			user:  &VRFConfig{Name: "a"},
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "a", Table: ptr.To(100)},
+		},
+		{
+			name:  "different name does not inherit the provider table",
+			user:  &VRFConfig{Name: "b"},
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "b"},
+		},
+		{
+			name:  "different name keeps the user table",
+			user:  &VRFConfig{Name: "b", Table: ptr.To(7)},
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "b", Table: ptr.To(7)},
+		},
+		{
+			name:  "user table without a name overrides the provider table",
+			user:  &VRFConfig{Table: ptr.To(7)},
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "a", Table: ptr.To(7)},
+		},
+		{
+			name:  "user name takes a provider table that has no name",
+			user:  &VRFConfig{Name: "b"},
+			cloud: &VRFConfig{Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "b", Table: ptr.To(100)},
+		},
+		{
+			name:  "provider only",
+			cloud: &VRFConfig{Name: "a", Table: ptr.To(100)},
+			want:  &VRFConfig{Name: "a", Table: ptr.To(100)},
+		},
+		{
+			name: "user only",
+			user: &VRFConfig{Name: "b"},
+			want: &VRFConfig{Name: "b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			user := &NetworkConfig{Interface: InterfaceConfig{VRF: tt.user}}
+			cloud := &NetworkConfig{Interface: InterfaceConfig{VRF: tt.cloud}}
+			userBefore := cloneNetworkConfigForTest(t, user)
+			cloudBefore := cloneNetworkConfigForTest(t, cloud)
+			got := MergeNetworkConfig(user, cloud)
+			if diff := cmp.Diff(tt.want, got.Interface.VRF); diff != "" {
+				t.Fatalf("merged VRF mismatch (-want +got):\n%s", diff)
+			}
+			assertNoSharedMemory(t, "user input", reflect.ValueOf(got), reflect.ValueOf(user))
+			assertNoSharedMemory(t, "cloud input", reflect.ValueOf(got), reflect.ValueOf(cloud))
+
+			// The driver defaults the merged config, which derives a missing table from the name.
+			got.Default()
+			wantDefaulted := &VRFConfig{Name: tt.want.Name, Table: tt.want.Table}
+			if wantDefaulted.Table == nil {
+				wantDefaulted.Table = ptr.To(TableIDForName(tt.want.Name))
+			}
+			if diff := cmp.Diff(wantDefaulted, got.Interface.VRF); diff != "" {
+				t.Errorf("defaulted VRF mismatch (-want +got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(userBefore, user); diff != "" {
+				t.Errorf("user config changed (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(cloudBefore, cloud); diff != "" {
+				t.Errorf("cloud config changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// The driver merges the user config over the device config, and that result
+// over the profile config. A device VRF must not take a profile VRF's table.
+func TestMergeNetworkConfigVRFDeviceOverProfile(t *testing.T) {
+	device := &NetworkConfig{Interface: InterfaceConfig{VRF: &VRFConfig{Name: "a"}}}
+	profile := &NetworkConfig{Interface: InterfaceConfig{VRF: &VRFConfig{Name: "c", Table: ptr.To(7)}}}
+
+	merged := MergeNetworkConfig(MergeNetworkConfig(&NetworkConfig{}, device), profile)
+	merged.Default()
+
+	want := &VRFConfig{Name: "a", Table: ptr.To(TableIDForName("a"))}
+	if diff := cmp.Diff(want, merged.Interface.VRF); diff != "" {
+		t.Errorf("VRF mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -544,273 +784,4 @@ func cloneNetworkConfigForTest(t *testing.T, config *NetworkConfig) *NetworkConf
 		t.Fatalf("unmarshal NetworkConfig: %v", err)
 	}
 	return copy
-}
-
-// These lists drive the list-based tests below and must match the configuration types.
-var deepCopyInterfacePointerFields = []string{
-	"DHCP",
-	"MTU",
-	"HardwareAddr",
-	"GSOMaxSize",
-	"GROMaxSize",
-	"GSOIPv4MaxSize",
-	"GROIPv4MaxSize",
-	"DisableEBPFPrograms",
-	"Forwarding",
-	"ARPIgnore",
-	"ARPAnnounce",
-	"ARPNotify",
-	"AddrGenMode",
-	"AcceptRA",
-	"VRF",
-	"IPVlan",
-}
-
-var zeroOverrideInterfaceFields = []string{
-	"DHCP",
-	"MTU",
-	"HardwareAddr",
-	"GSOMaxSize",
-	"GROMaxSize",
-	"GSOIPv4MaxSize",
-	"GROIPv4MaxSize",
-	"DisableEBPFPrograms",
-	"Forwarding",
-	"ARPIgnore",
-	"ARPAnnounce",
-	"ARPNotify",
-	"AddrGenMode",
-	"AcceptRA",
-}
-
-var nestedZeroOverrideFields = []string{
-	"VRF.Table",
-}
-
-func TestMergeFieldListsCoverMutableFields(t *testing.T) {
-	expectedDeepCopies := []string{
-		"Interface.Addresses",
-		"Interface.VRF.Table",
-		"Routes",
-		"Rules",
-		"Neighbors",
-		"Ethtool",
-		"Ethtool.Features",
-		"Ethtool.PrivateFlags",
-	}
-	for _, name := range deepCopyInterfacePointerFields {
-		expectedDeepCopies = append(expectedDeepCopies, "Interface."+name)
-	}
-
-	wantDeepCopy := listAsSet(expectedDeepCopies)
-	gotDeepCopy := listAsSet(mutableFieldPaths(reflect.TypeOf(NetworkConfig{}), ""))
-	for path := range gotDeepCopy {
-		if !wantDeepCopy[path] {
-			t.Errorf("mutable field %s is missing from the deep copy field lists", path)
-		}
-	}
-	for path := range wantDeepCopy {
-		if !gotDeepCopy[path] {
-			t.Errorf("the deep copy field lists name an unknown mutable field %s", path)
-		}
-	}
-
-	zeroOverride := listAsSet(zeroOverrideInterfaceFields)
-	nested := listAsSet(nestedZeroOverrideFields)
-	interfaceType := reflect.TypeOf(InterfaceConfig{})
-	for i := range interfaceType.NumField() {
-		field := interfaceType.Field(i)
-		if field.Type.Kind() != reflect.Pointer {
-			continue
-		}
-		if field.Type.Elem().Kind() != reflect.Struct {
-			if !zeroOverride[field.Name] {
-				t.Errorf("pointer field %s is missing from the zero override field lists", field.Name)
-			}
-			continue
-		}
-		nestedType := field.Type.Elem()
-		for j := range nestedType.NumField() {
-			nestedField := nestedType.Field(j)
-			if nestedField.Type.Kind() != reflect.Pointer {
-				continue
-			}
-			path := field.Name + "." + nestedField.Name
-			if !nested[path] {
-				t.Errorf("pointer field %s is missing from the zero override field lists", path)
-			}
-		}
-	}
-
-	for _, name := range zeroOverrideInterfaceFields {
-		if _, ok := interfaceType.FieldByName(name); !ok {
-			t.Errorf("zeroOverrideInterfaceFields lists unknown field %s", name)
-		}
-	}
-	for _, path := range nestedZeroOverrideFields {
-		if !fieldPathExists(interfaceType, path) {
-			t.Errorf("nestedZeroOverrideFields lists unknown field %s", path)
-		}
-	}
-}
-
-func TestDeepCopyClonesEveryListedPointerField(t *testing.T) {
-	paths := append(append([]string{}, deepCopyInterfacePointerFields...), nestedZeroOverrideFields...)
-	for _, path := range paths {
-		t.Run(path, func(t *testing.T) {
-			user := configWithInterfacePointer(t, path)
-			provider := configWithInterfacePointer(t, path)
-			for _, tc := range []struct {
-				name   string
-				user   *NetworkConfig
-				cloud  *NetworkConfig
-				source *NetworkConfig
-			}{
-				{name: "nil provider", user: user, source: user},
-				{name: "user selected", user: user, cloud: ipvlanConfig(), source: user},
-				{name: "provider selected", user: &NetworkConfig{}, cloud: provider, source: provider},
-			} {
-				merged := MergeNetworkConfig(tc.user, tc.cloud)
-				mergedPtr := mustFieldPath(t, reflect.ValueOf(merged).Elem().FieldByName("Interface"), path)
-				if mergedPtr.IsNil() {
-					t.Fatalf("%s: merged %s is nil", tc.name, path)
-				}
-				sourcePtr := mustFieldPath(t, reflect.ValueOf(tc.source).Elem().FieldByName("Interface"), path)
-				if mergedPtr.Pointer() == sourcePtr.Pointer() {
-					t.Errorf("%s: merged %s aliases its source", tc.name, path)
-				}
-			}
-		})
-	}
-}
-
-func configWithInterfacePointer(t *testing.T, path string) *NetworkConfig {
-	t.Helper()
-	config := ipvlanConfig()
-	setFieldPointer(t, reflect.ValueOf(config).Elem().FieldByName("Interface"), path, false)
-	return config
-}
-
-func ipvlanConfig() *NetworkConfig {
-	return &NetworkConfig{Interface: InterfaceConfig{Type: InterfaceTypeIPVLAN}}
-}
-
-func TestExplicitZeroOverridesEveryListedField(t *testing.T) {
-	paths := append(append([]string{}, zeroOverrideInterfaceFields...), nestedZeroOverrideFields...)
-	for _, path := range paths {
-		t.Run(path, func(t *testing.T) {
-			user := &NetworkConfig{}
-			setFieldPointer(t, reflect.ValueOf(user).Elem().FieldByName("Interface"), path, true)
-			cloud := &NetworkConfig{}
-			setFieldPointer(t, reflect.ValueOf(cloud).Elem().FieldByName("Interface"), path, false)
-
-			merged := MergeNetworkConfig(user, cloud)
-			mergedPtr := mustFieldPath(t, reflect.ValueOf(merged).Elem().FieldByName("Interface"), path)
-			if mergedPtr.IsNil() {
-				t.Fatalf("merged %s is nil", path)
-			}
-			if !mergedPtr.Elem().IsZero() {
-				t.Errorf("merged %s = %v, want the explicit user zero value", path, mergedPtr.Elem().Interface())
-			}
-		})
-	}
-}
-
-func mutableFieldPaths(structType reflect.Type, prefix string) []string {
-	var paths []string
-	for i := range structType.NumField() {
-		field := structType.Field(i)
-		path := field.Name
-		if prefix != "" {
-			path = prefix + "." + field.Name
-		}
-
-		switch field.Type.Kind() {
-		case reflect.Pointer:
-			paths = append(paths, path)
-			if field.Type.Elem().Kind() == reflect.Struct {
-				paths = append(paths, mutableFieldPaths(field.Type.Elem(), path)...)
-			}
-		case reflect.Slice:
-			paths = append(paths, path)
-			if field.Type.Elem().Kind() == reflect.Struct {
-				paths = append(paths, mutableFieldPaths(field.Type.Elem(), path+"[]")...)
-			}
-		case reflect.Map:
-			paths = append(paths, path)
-		case reflect.Struct:
-			paths = append(paths, mutableFieldPaths(field.Type, path)...)
-		}
-	}
-	return paths
-}
-
-func listAsSet(names []string) map[string]bool {
-	set := make(map[string]bool, len(names))
-	for _, name := range names {
-		set[name] = true
-	}
-	return set
-}
-
-func fieldPathExists(structType reflect.Type, path string) bool {
-	for _, part := range strings.Split(path, ".") {
-		if structType.Kind() == reflect.Pointer {
-			structType = structType.Elem()
-		}
-		field, ok := structType.FieldByName(part)
-		if !ok {
-			return false
-		}
-		structType = field.Type
-	}
-	return true
-}
-
-// setFieldPointer sets the pointer at path to a new zero or non-zero value,
-// allocating any struct pointer along the way.
-func setFieldPointer(t *testing.T, structValue reflect.Value, path string, zero bool) {
-	t.Helper()
-
-	field := mustFieldPath(t, structValue, path)
-	value := reflect.New(field.Type().Elem())
-	if !zero {
-		switch elem := value.Elem(); elem.Kind() {
-		case reflect.Bool:
-			elem.SetBool(true)
-		case reflect.String:
-			elem.SetString("non-zero")
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			elem.SetInt(7)
-		case reflect.Struct:
-			// A struct pointer only needs to be non-nil here.
-		default:
-			t.Fatalf("unsupported pointer kind %s for %s; extend setFieldPointer", elem.Kind(), path)
-		}
-	}
-	field.Set(value)
-}
-
-// mustFieldPath walks a dotted field path, allocating struct pointers as needed.
-func mustFieldPath(t *testing.T, structValue reflect.Value, path string) reflect.Value {
-	t.Helper()
-
-	current := structValue
-	parts := strings.Split(path, ".")
-	for i, part := range parts {
-		if current.Kind() == reflect.Pointer {
-			if current.IsNil() {
-				if !current.CanSet() {
-					t.Fatalf("cannot allocate %s while resolving %s", parts[i-1], path)
-				}
-				current.Set(reflect.New(current.Type().Elem()))
-			}
-			current = current.Elem()
-		}
-		current = current.FieldByName(part)
-		if !current.IsValid() {
-			t.Fatalf("field %s not found while resolving %s", part, path)
-		}
-	}
-	return current
 }
