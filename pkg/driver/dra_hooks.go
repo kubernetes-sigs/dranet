@@ -325,6 +325,10 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		klog.Warningf("Failed to find device %s in inventory for claim %s", result.Device, claim.UID)
 	}
 
+	pool := result.Pool
+	if pool == "" {
+		pool = np.nodeName
+	}
 	deviceCfg := DeviceConfig{
 		Claim: types.NamespacedName{
 			Namespace: claim.Namespace,
@@ -332,6 +336,12 @@ func (np *NetworkDriver) prepareDevice(ctx context.Context, nlHandle nlwrap.Hand
 		},
 		NetworkInterfaceConfigInPod: netconf,
 		DeviceSnapshot:              deviceSnapshot,
+		Metadata: &DeviceMetadata{
+			Request:      result.Request,
+			Pool:         pool,
+			ClaimUID:     claim.UID,
+			PodClaimName: claim.Annotations[resourceapi.PodResourceClaimAnnotation],
+		},
 	}
 
 	// IB-only path: device has RDMA capability but no netdev interface.
@@ -635,6 +645,9 @@ func (np *NetworkDriver) unprepareResourceClaim(_ context.Context, claim kubelet
 	}
 
 	np.podConfigStore.DeleteClaim(claim.NamespacedName)
+	if err := np.cleanupClaimMetadata(claim.Namespace, claim.Name); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -20,11 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
 
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	metav1apply "k8s.io/client-go/applyconfigurations/meta/v1"
@@ -94,11 +98,22 @@ func (np *NetworkDriver) CreateContainer(ctx context.Context, pod *api.PodSandbo
 	return adjust, update, err
 }
 
-func (np *NetworkDriver) createContainer(_ context.Context, _ *api.PodSandbox, _ *api.Container, podConfig PodConfig) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	// Containers only care about the RDMA char devices.
+func (np *NetworkDriver) createContainer(_ context.Context, _ *api.PodSandbox, ctr *api.Container, podConfig PodConfig) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	devPaths := set.Set[string]{}
+	// Pre-populate existing container mount destinations (including any CDI
+	// mounts injected by the container runtime before NRI runs) so DRANET never
+	// adds a duplicate mount at the same destination.
+	mountDests := set.Set[string]{}
+	if ctr != nil {
+		for _, m := range ctr.GetMounts() {
+			if dest := m.GetDestination(); dest != "" {
+				mountDests.Insert(filepath.Clean(dest))
+			}
+		}
+	}
 	adjust := &api.ContainerAdjustment{}
 
+	var metadataMounts []*api.Mount
 	for _, config := range podConfig.DeviceConfigs {
 		for _, dev := range config.RDMADevice.DevChars {
 			// do not insert the same path multiple times
@@ -114,6 +129,26 @@ func (np *NetworkDriver) createContainer(_ context.Context, _ *api.PodSandbox, _
 				Minor: dev.Minor,
 			})
 		}
+		if np.metadataDir != "" && config.Metadata != nil && config.Metadata.Request != "" {
+			dest := filepath.Clean(np.metadataContainerPath(config.Claim.Name, config.Metadata))
+			if mountDests.Has(dest) {
+				continue
+			}
+			mountDests.Insert(dest)
+			metadataMounts = append(metadataMounts, &api.Mount{
+				Destination: dest,
+				Type:        "bind",
+				Source:      np.metadataHostPath(config.Claim, config.Metadata.Request),
+				Options:     []string{"ro", "bind"},
+			})
+		}
+	}
+
+	slices.SortFunc(metadataMounts, func(a, b *api.Mount) int {
+		return strings.Compare(a.Destination, b.Destination)
+	})
+	for _, m := range metadataMounts {
+		adjust.AddMount(m)
 	}
 
 	return adjust, nil, nil
@@ -157,6 +192,7 @@ func (np *NetworkDriver) runPodSandbox(ctx context.Context, pod *api.PodSandbox,
 
 	// Track all the status updates needed for the resource claims of the pod.
 	statusUpdates := map[types.NamespacedName]*resourceapply.ResourceClaimStatusApplyConfiguration{}
+	networkDataByDevice := map[string]*resourceapi.NetworkDeviceData{}
 	// Process the configurations of the ResourceClaim
 	for deviceName, config := range podConfig.DeviceConfigs {
 		logger.V(4).Info("RunPodSandbox processing device", "device", deviceName, "config", fmt.Sprintf("%#v", config))
@@ -178,15 +214,21 @@ func (np *NetworkDriver) runPodSandbox(ctx context.Context, pod *api.PodSandbox,
 		// Block 1: netdev operations — only when a network interface is present.
 		if ifName != "" {
 			if config.NetworkInterfaceConfigInPod.Interface.IsSubinterface() {
-				if err := createSubinterfaceInNS(ctx, ns, deviceName, config, resourceClaimStatusDevice); err != nil {
+				networkData, err := createSubinterfaceInNS(ctx, ns, deviceName, config, resourceClaimStatusDevice)
+				if err != nil {
 					np.eventRecorder.Eventf(podObjectRef(pod), v1.EventTypeWarning, "NetworkDeviceCreateFailed",
 						"failed to create subinterface on network device %s to pod %s/%s: %v", deviceName, pod.GetNamespace(), pod.GetName(), err)
 					return err
 				}
-			} else if err := attachNetdevToNS(ctx, ns, deviceName, config, resourceClaimStatusDevice); err != nil {
-				np.eventRecorder.Eventf(podObjectRef(pod), v1.EventTypeWarning, "NetworkDeviceAttachFailed",
-					"failed to attach network device %s to pod %s/%s: %v", deviceName, pod.GetNamespace(), pod.GetName(), err)
-				return err
+				networkDataByDevice[deviceName] = networkData
+			} else {
+				networkData, err := attachNetdevToNS(ctx, ns, deviceName, config, resourceClaimStatusDevice)
+				if err != nil {
+					np.eventRecorder.Eventf(podObjectRef(pod), v1.EventTypeWarning, "NetworkDeviceAttachFailed",
+						"failed to attach network device %s to pod %s/%s: %v", deviceName, pod.GetNamespace(), pod.GetName(), err)
+					return err
+				}
+				networkDataByDevice[deviceName] = networkData
 			}
 		}
 
@@ -217,6 +259,14 @@ func (np *NetworkDriver) runPodSandbox(ctx context.Context, pod *api.PodSandbox,
 
 		resourceClaimStatus.WithDevices(resourceClaimStatusDevice)
 	}
+
+	// Write KEP-5304 device metadata files before RunPodSandbox returns so
+	// subsequent CreateContainer calls bind-mount the final networkData.
+	if err := np.writePodMetadata(podConfig, networkDataByDevice); err != nil {
+		logger.Error(err, "RunPodSandbox failed to write device metadata")
+		return fmt.Errorf("failed to write device metadata for pod %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
+	}
+
 	// do not block the handler to update the status
 	for claim, status := range statusUpdates {
 		resourceClaimApply := resourceapply.ResourceClaim(claim.Name, claim.Namespace).WithStatus(status)
@@ -261,7 +311,7 @@ func attachRdmaToNS(ctx context.Context, linkDev, ns string, resourceClaimStatus
 // attachNetdevToNS moves the host network interface into the pod network namespace,
 // applies all associated configuration (ethtool, eBPF, routes, rules, neighbors),
 // and records the resulting status conditions on resourceClaimStatusDevice.
-func attachNetdevToNS(ctx context.Context, ns, deviceName string, config DeviceConfig, resourceClaimStatusDevice *resourceapply.AllocatedDeviceStatusApplyConfiguration) error {
+func attachNetdevToNS(ctx context.Context, ns, deviceName string, config DeviceConfig, resourceClaimStatusDevice *resourceapply.AllocatedDeviceStatusApplyConfiguration) (*resourceapi.NetworkDeviceData, error) {
 	ifName := config.NetworkInterfaceConfigInHost.Interface.Name
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "device", deviceName, "interface", ifName, "netns", ns)
 	logger.V(2).Info("RunPodSandbox processing Network device")
@@ -270,15 +320,15 @@ func attachNetdevToNS(ctx context.Context, ns, deviceName string, config DeviceC
 	networkData, err := nsAttachNetdev(ifName, ns, config.NetworkInterfaceConfigInPod.Interface)
 	if err != nil {
 		logger.Error(err, "RunPodSandbox error moving network device to namespace")
-		return fmt.Errorf("error moving network device %s to namespace %s: %v", deviceName, ns, err)
+		return nil, fmt.Errorf("error moving network device %s to namespace %s: %v", deviceName, ns, err)
 	}
 
 	// Configure the moved device (ethtool, vrf, routes, neighbors, rules)
 	if err := configureNetdevInNS(ctx, ns, deviceName, config, networkData.InterfaceName, resourceClaimStatusDevice); err != nil {
 		if detachErr := nsDetachNetdev(ns, networkData.InterfaceName, ifName); detachErr != nil {
-			return errors.Join(err, fmt.Errorf("failed to return network device %s after a configuration failure: %w", deviceName, detachErr))
+			return nil, errors.Join(err, fmt.Errorf("failed to return network device %s after a configuration failure: %w", deviceName, detachErr))
 		}
-		return err
+		return nil, err
 	}
 
 	resourceClaimStatusDevice.WithConditions(
@@ -292,12 +342,12 @@ func attachNetdevToNS(ctx context.Context, ns, deviceName string, config DeviceC
 		WithHardwareAddress(networkData.HardwareAddress).
 		WithIPs(networkData.IPs...),
 	) // End of WithNetworkData
-	return nil
+	return networkData, nil
 }
 
 // createSubinterfaceInNS creates a subinterface in the pod network namespace,
 // applies all associated configurations, and records the status conditions.
-func createSubinterfaceInNS(ctx context.Context, ns, deviceName string, config DeviceConfig, resourceClaimStatusDevice *resourceapply.AllocatedDeviceStatusApplyConfiguration) error {
+func createSubinterfaceInNS(ctx context.Context, ns, deviceName string, config DeviceConfig, resourceClaimStatusDevice *resourceapply.AllocatedDeviceStatusApplyConfiguration) (*resourceapi.NetworkDeviceData, error) {
 	logger := klog.FromContext(ctx)
 	hostIfName := config.NetworkInterfaceConfigInHost.Interface.Name
 	logger.V(2).Info("RunPodSandbox creating subinterface on parent device", "parentDevice", hostIfName)
@@ -305,16 +355,16 @@ func createSubinterfaceInNS(ctx context.Context, ns, deviceName string, config D
 	networkData, err := nsCreateSubinterface(hostIfName, ns, config.NetworkInterfaceConfigInPod.Interface)
 	if err != nil {
 		logger.Error(err, "RunPodSandbox error creating subinterface", "parentDevice", hostIfName, "netns", ns)
-		return fmt.Errorf("error creating subinterface on parent %s in namespace %s: %v", hostIfName, ns, err)
+		return nil, fmt.Errorf("error creating subinterface on parent %s in namespace %s: %v", hostIfName, ns, err)
 	}
 
 	// Configure the subinterface (ethtool, vrf, routes, neighbors, rules)
 	if err := configureNetdevInNS(ctx, ns, deviceName, config, networkData.InterfaceName, resourceClaimStatusDevice); err != nil {
 		// Delete the child now rather than leaving it half configured until pod teardown.
 		if delErr := nsDeleteSubinterface(ns, networkData.InterfaceName); delErr != nil {
-			return errors.Join(err, fmt.Errorf("failed to delete subinterface %s after a configuration failure: %w", networkData.InterfaceName, delErr))
+			return nil, errors.Join(err, fmt.Errorf("failed to delete subinterface %s after a configuration failure: %w", networkData.InterfaceName, delErr))
 		}
-		return err
+		return nil, err
 	}
 
 	// Report the device only after the configuration succeeds, so a failure
@@ -330,7 +380,7 @@ func createSubinterfaceInNS(ctx context.Context, ns, deviceName string, config D
 		WithHardwareAddress(networkData.HardwareAddress).
 		WithIPs(networkData.IPs...),
 	)
-	return nil
+	return networkData, nil
 }
 
 // configureNetdevInNS applies common L3 configurations (ethtool, eBPF, VRF, routes, rules, and neighbors)
