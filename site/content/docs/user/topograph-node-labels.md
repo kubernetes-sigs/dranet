@@ -228,8 +228,9 @@ spec:
 
 Topograph and DRANET do not interact directly. They meet in the scheduler:
 the node label selects the nodes, and the claim selects the devices on each
-node. Other schedulers that place Pods by a node label, such as Kueue Topology
-Aware Scheduling and KAI Scheduler, can use the same labels.
+node. Other schedulers that place Pods by a node label, such as
+[Kueue Topology Aware Scheduling](/docs/user/kueue-tas/) and KAI Scheduler, can
+use the same labels.
 
 Check where the Pods run:
 
