@@ -36,6 +36,7 @@ run_check() {
 
 run_check "verify-gofmt" "hack/verify-gofmt.sh"
 run_check "verify-go-mod" "hack/verify-go-mod.sh"
+run_check "verify-pciids" "hack/verify-pciids.sh"
 
 if [ "${ret}" -ne 0 ]; then
   echo "=== Verification Failed ==="

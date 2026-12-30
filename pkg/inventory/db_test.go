@@ -462,15 +462,15 @@ func TestBuildIPList(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, kept := buildIPList(tc.ips, tc.maxBytes)
+			got, kept := joinWithinLimit(tc.ips, tc.maxBytes)
 			if got != tc.want {
-				t.Errorf("buildIPList = %q, want %q", got, tc.want)
+				t.Errorf("joinWithinLimit = %q, want %q", got, tc.want)
 			}
 			if kept != tc.wantKept {
-				t.Errorf("buildIPList kept = %d, want %d", kept, tc.wantKept)
+				t.Errorf("joinWithinLimit kept = %d, want %d", kept, tc.wantKept)
 			}
 			if len(got) > tc.maxBytes && tc.maxBytes > 0 {
-				t.Errorf("buildIPList result length %d exceeds maxBytes %d", len(got), tc.maxBytes)
+				t.Errorf("joinWithinLimit result length %d exceeds maxBytes %d", len(got), tc.maxBytes)
 			}
 		})
 	}

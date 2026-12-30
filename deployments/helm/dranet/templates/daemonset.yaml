@@ -29,6 +29,9 @@ spec:
     spec:
       hostNetwork: true
       serviceAccountName: {{ include "dranet.serviceAccountName" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

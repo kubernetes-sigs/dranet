@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"sigs.k8s.io/dranet/pkg/apis"
 	"sigs.k8s.io/dranet/pkg/cloudprovider"
@@ -499,19 +500,19 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 	return append(pciDevices, otherDevices...)
 }
 
-// buildIPList joins ips with commas, stopping before any address that would
-// push the result past maxBytes. It returns the (possibly truncated) joined
-// string and the number of addresses that were included.
-func buildIPList(ips []string, maxBytes int) (string, int) {
-	if len(ips) == 0 {
+// joinWithinLimit joins values with commas, stopping before any value that
+// would push the result past maxBytes. It returns the (possibly truncated)
+// joined string and the number of values that were included.
+func joinWithinLimit(values []string, maxBytes int) (string, int) {
+	if len(values) == 0 {
 		return "", 0
 	}
 
 	var builder strings.Builder
 	kept := 0
 
-	for i, ip := range ips {
-		addedLength := len(ip)
+	for i, value := range values {
+		addedLength := len(value)
 		if i > 0 {
 			addedLength++ // comma separator
 		}
@@ -523,11 +524,44 @@ func buildIPList(ips []string, maxBytes int) (string, int) {
 		if i > 0 {
 			builder.WriteByte(',')
 		}
-		builder.WriteString(ip)
+		builder.WriteString(value)
 		kept++
 	}
 
 	return builder.String(), kept
+}
+
+// truncateAttributeValue cuts value to DRA's per-attribute string limit
+// (resourceapi.DeviceAttributeMaxValueLength). A longer value makes the API
+// server reject the whole ResourceSlice, so no device of the node would be
+// published. The cut is made on a UTF-8 rune boundary.
+func truncateAttributeValue(attr resourceapi.QualifiedName, ifName, value string) string {
+	if len(value) <= resourceapi.DeviceAttributeMaxValueLength {
+		return value
+	}
+	end := resourceapi.DeviceAttributeMaxValueLength
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	klog.V(4).Infof("Truncated %s attribute on %s from %d to %d bytes to stay within DRA's %d-byte limit",
+		attr, ifName, len(value), end, resourceapi.DeviceAttributeMaxValueLength)
+	return value[:end]
+}
+
+// joinAttributeValues sorts names and joins them with commas, keeping only
+// the names that fit within DRA's per-attribute string limit. Sorting makes
+// both the published value and the truncation deterministic: the names come
+// from sets, and a value that changes order between scans would republish
+// the ResourceSlice for no reason.
+func joinAttributeValues(attr resourceapi.QualifiedName, ifName string, names []string) string {
+	sorted := slices.Clone(names)
+	sort.Strings(sorted)
+	joined, kept := joinWithinLimit(sorted, resourceapi.DeviceAttributeMaxValueLength)
+	if kept < len(sorted) {
+		klog.V(4).Infof("Truncated %s attribute on %s: kept %d of %d names to stay within DRA's %d-byte limit",
+			attr, ifName, kept, len(sorted), resourceapi.DeviceAttributeMaxValueLength)
+	}
+	return joined
 }
 
 func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
@@ -536,7 +570,9 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 	device.Attributes[apis.AttrMac] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().HardwareAddr.String())}
 	device.Attributes[apis.AttrMTU] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(link.Attrs().MTU))}
 	device.Attributes[apis.AttrEncapsulation] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().EncapType)}
-	device.Attributes[apis.AttrAlias] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().Alias)}
+	// The kernel accepts an interface alias of up to 255 bytes (IFALIASZ),
+	// far more than DRA allows in a single attribute value.
+	device.Attributes[apis.AttrAlias] = resourceapi.DeviceAttribute{StringValue: ptr.To(truncateAttributeValue(apis.AttrAlias, ifName, link.Attrs().Alias))}
 	device.Attributes[apis.AttrState] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Attrs().OperState.String())}
 	device.Attributes[apis.AttrType] = resourceapi.DeviceAttribute{StringValue: ptr.To(link.Type())}
 
@@ -565,7 +601,7 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 		if v4.Len() > 0 {
 			ips := v4.UnsortedList()
 			sort.Strings(ips)
-			joined, kept := buildIPList(ips, resourceapi.DeviceAttributeMaxValueLength)
+			joined, kept := joinWithinLimit(ips, resourceapi.DeviceAttributeMaxValueLength)
 			if joined != "" {
 				device.Attributes[apis.AttrIPv4] = resourceapi.DeviceAttribute{StringValue: ptr.To(joined)}
 			}
@@ -577,7 +613,7 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 		if v6.Len() > 0 {
 			ips := v6.UnsortedList()
 			sort.Strings(ips)
-			joined, kept := buildIPList(ips, resourceapi.DeviceAttributeMaxValueLength)
+			joined, kept := joinWithinLimit(ips, resourceapi.DeviceAttributeMaxValueLength)
 			if joined != "" {
 				device.Attributes[apis.AttrIPv6] = resourceapi.DeviceAttribute{StringValue: ptr.To(joined)}
 			}
@@ -592,13 +628,17 @@ func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
 	filterNames, ok := getTcFilters(link)
 	if ok {
 		isEbpf = true
-		device.Attributes[apis.AttrTCFilterNames] = resourceapi.DeviceAttribute{StringValue: ptr.To(strings.Join(filterNames, ","))}
+		if joined := joinAttributeValues(apis.AttrTCFilterNames, ifName, filterNames); joined != "" {
+			device.Attributes[apis.AttrTCFilterNames] = resourceapi.DeviceAttribute{StringValue: ptr.To(joined)}
+		}
 	}
 
 	programNames, ok := getTcxFilters(link)
 	if ok {
 		isEbpf = true
-		device.Attributes[apis.AttrTCXProgramNames] = resourceapi.DeviceAttribute{StringValue: ptr.To(strings.Join(programNames, ","))}
+		if joined := joinAttributeValues(apis.AttrTCXProgramNames, ifName, programNames); joined != "" {
+			device.Attributes[apis.AttrTCXProgramNames] = resourceapi.DeviceAttribute{StringValue: ptr.To(joined)}
+		}
 	}
 	device.Attributes[apis.AttrEBPF] = resourceapi.DeviceAttribute{BoolValue: &isEbpf}
 
