@@ -46,6 +46,12 @@ func nsAttachNetdev(hostIfName string, containerNsPAth string, interfaceConfig a
 		return nil, fmt.Errorf("acceptRA requires an MTU of at least %d, but %s has MTU %d and the claim sets no mtu", apis.MinIPv6MTU, hostIfName, hostDev.Attrs().MTU)
 	}
 
+	// The port can join a bond after the scan or the allocation, so check the
+	// live master before the link is touched.
+	if err := rejectBondMember(hostDev); err != nil {
+		return nil, err
+	}
+
 	// Open the namespace before the device is touched so a missing namespace
 	// leaves the host device as it was.
 	containerNs, err := netns.GetFromPath(containerNsPAth)
@@ -151,6 +157,25 @@ func restoreHostLinkState(hostDev netlink.Link) error {
 	}
 	if err := netlink.LinkSetUp(hostDev); err != nil {
 		return fmt.Errorf("failed to set %q back up: %w", hostDev.Attrs().Name, err)
+	}
+	return nil
+}
+
+// rejectBondMember returns an error if the interface is currently a member of a
+// bond. The kernel does not refuse to move a member: it releases it from the
+// bond on the way, so the bond on the host loses a port without any error, and
+// nothing adds the port back when the interface returns from the Pod.
+func rejectBondMember(hostDev netlink.Link) error {
+	attrs := hostDev.Attrs()
+	if attrs.MasterIndex == 0 {
+		return nil
+	}
+	master, err := netlink.LinkByIndex(attrs.MasterIndex)
+	if err != nil {
+		return fmt.Errorf("failed to get the master (index %d) of interface %s: %w", attrs.MasterIndex, attrs.Name, err)
+	}
+	if _, ok := master.(*netlink.Bond); ok {
+		return fmt.Errorf("interface %s is a member of bond %s and can not be moved to a Pod", attrs.Name, master.Attrs().Name)
 	}
 	return nil
 }

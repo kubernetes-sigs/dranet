@@ -354,6 +354,94 @@ func test_nsAttachNetdevRejectsAcceptRABelowIPv6MTU_Namespaced(t *testing.T) {
 	}
 }
 
+// A port that is a member of a bond is rejected before it is set down or moved,
+// so the bond on the host keeps it. The same port is accepted once released.
+func Test_nsAttachNetdevRejectsBondMember(t *testing.T) {
+	userns.Run(t, test_nsAttachNetdevRejectsBondMember_Namespaced, syscall.CLONE_NEWNET, syscall.CLONE_NEWNS)
+}
+
+func test_nsAttachNetdevRejectsBondMember_Namespaced(t *testing.T) {
+	const portName, bondName = "bondport0", "testbond0"
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hostNS, err := netns.Get()
+	if err != nil {
+		t.Fatalf("failed to get the host namespace: %v", err)
+	}
+	defer hostNS.Close()
+	rndString := make([]byte, 4)
+	if _, err := rand.Read(rndString); err != nil {
+		t.Fatalf("fail to generate random name: %v", err)
+	}
+	nsName := fmt.Sprintf("ns%x", rndString)
+	testNS, err := netns.NewNamed(nsName)
+	if err != nil {
+		t.Fatalf("failed to create network namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		testNS.Close()
+		_ = netns.DeleteNamed(nsName)
+	})
+	if err := netns.Set(hostNS); err != nil {
+		t.Fatalf("failed to switch back to the host namespace: %v", err)
+	}
+	containerNsPath := path.Join("/run/netns", nsName)
+
+	bond := netlink.NewLinkBond(netlink.LinkAttrs{Name: bondName})
+	bond.Mode = netlink.BOND_MODE_ACTIVE_BACKUP
+	if err := netlink.LinkAdd(bond); err != nil {
+		t.Fatalf("failed to add bond: %v", err)
+	}
+	// A port joins a bond while it is down; the bond brings it up.
+	port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: portName}}
+	if err := netlink.LinkAdd(port); err != nil {
+		t.Fatalf("failed to add port: %v", err)
+	}
+	if err := netlink.LinkSetMaster(port, bond); err != nil {
+		t.Fatalf("failed to add the port to the bond: %v", err)
+	}
+	if err := netlink.LinkSetUp(bond); err != nil {
+		t.Fatalf("failed to set the bond up: %v", err)
+	}
+	before, err := nlwrap.LinkByName(portName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Attrs().MasterIndex != bond.Attrs().Index || before.Attrs().Flags&net.FlagUp == 0 {
+		t.Fatalf("port is not an up member of the bond: master=%d flags=%v", before.Attrs().MasterIndex, before.Attrs().Flags)
+	}
+
+	// Link events also show a down that a later up would hide.
+	events, done := subscribeLinkEvents(t, before.Attrs().Index)
+	config := apis.InterfaceConfig{Name: "dranet0"}
+	_, err = nsAttachNetdev(portName, containerNsPath, config)
+	if err == nil || !strings.Contains(err.Error(), portName) || !strings.Contains(err.Error(), bondName) {
+		t.Fatalf("nsAttachNetdev() error = %v, want an error that names %s and %s", err, portName, bondName)
+	}
+	// Events of the call arrive asynchronously; give them a moment before stopping.
+	time.Sleep(200 * time.Millisecond)
+	close(done)
+	for _, event := range <-events {
+		if !strings.Contains(event, "flags=up") {
+			t.Errorf("the port was set down during the rejection: %s", event)
+		}
+	}
+	after, err := nlwrap.LinkByName(portName)
+	if err != nil {
+		t.Fatalf("port is gone after the rejection: %v", err)
+	}
+	if after.Attrs().MasterIndex != before.Attrs().MasterIndex || after.Attrs().Flags != before.Attrs().Flags {
+		t.Errorf("port changed: before master=%d flags=%v, after master=%d flags=%v", before.Attrs().MasterIndex, before.Attrs().Flags, after.Attrs().MasterIndex, after.Attrs().Flags)
+	}
+
+	if err := netlink.LinkSetNoMaster(after); err != nil {
+		t.Fatalf("failed to release the port from the bond: %v", err)
+	}
+	if _, err := nsAttachNetdev(portName, containerNsPath, config); err != nil {
+		t.Errorf("nsAttachNetdev() error after the port left the bond: %v", err)
+	}
+}
+
 // subscribeLinkEvents collects the netlink link events for one interface index
 // in the host namespace. Closing done stops the collection; the result channel
 // then receives the events seen up to that point.
