@@ -347,6 +347,7 @@ func (db *DB) scan() []resourceapi.Device {
 	devices = db.addPCIAttributes(devices, pciInfo)
 	devices = db.addRDMAAttributes(devices)
 	devices = db.addCloudAttributes(devices)
+	dropBondMemberOverLimit(devices)
 
 	// Remove default interface.
 	gwInterfaces := db.getGwInterfaces()
@@ -436,6 +437,9 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 	}
 
 	otherDevices := []hostDevice{}
+	// Several netdevs can share a PCI function (a PF in switchdev mode and its
+	// VF representors), so bond membership is set once all of them are known.
+	pciLinks := make(map[string][]netlink.Link)
 
 	for _, link := range links {
 		ifName := link.Attrs().Name
@@ -475,6 +479,7 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 				continue
 			}
 			addLinkAttributes(&device.Device, link)
+			pciLinks[normalizedAddress] = append(pciLinks[normalizedAddress], link)
 		} else {
 			// Not a PCI device.
 
@@ -490,11 +495,16 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 				Attributes: make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute),
 			}
 			addLinkAttributes(newDevice, link)
+			addBondMemberAttribute(newDevice, []netlink.Link{link}, linksByIndex)
 			otherDevices = append(otherDevices, hostDevice{
 				Device:           *newDevice,
 				parentPCIAddress: resolveParentPCIAddress(link, linksByIndex, pciAddressForNetInterface),
 			})
 		}
+	}
+
+	for address, functionLinks := range pciLinks {
+		addBondMemberAttribute(&pciDeviceMap[address].Device, functionLinks, linksByIndex)
 	}
 
 	return append(pciDevices, otherDevices...)
@@ -562,6 +572,35 @@ func joinAttributeValues(attr resourceapi.QualifiedName, ifName string, names []
 			attr, ifName, kept, len(sorted), resourceapi.DeviceAttributeMaxValueLength)
 	}
 	return joined
+}
+
+func addBondMemberAttribute(device *resourceapi.Device, links []netlink.Link, linksByIndex map[int]netlink.Link) {
+	member, known := bondMembership(links, linksByIndex)
+	if !known {
+		delete(device.Attributes, apis.AttrBondMember)
+		return
+	}
+	device.Attributes[apis.AttrBondMember] = resourceapi.DeviceAttribute{BoolValue: ptr.To(member)}
+}
+
+// dropBondMemberOverLimit removes the bond membership of a device that exceeds
+// the DRA limit of attributes and capacities per device. The API server rejects
+// the whole ResourceSlice for one such device, while a selector that requires
+// the attribute to be present only skips a device without it.
+func dropBondMemberOverLimit(devices []hostDevice) {
+	for i := range devices {
+		device := &devices[i].Device
+		if _, ok := device.Attributes[apis.AttrBondMember]; !ok {
+			continue
+		}
+		count := len(device.Attributes) + len(device.Capacity)
+		if count <= resourceapi.ResourceSliceMaxAttributesAndCapacitiesPerDevice {
+			continue
+		}
+		klog.Warningf("Not publishing %s on device %s: %d attributes and capacities exceed the DRA limit of %d",
+			apis.AttrBondMember, device.Name, count, resourceapi.ResourceSliceMaxAttributesAndCapacitiesPerDevice)
+		delete(device.Attributes, apis.AttrBondMember)
+	}
 }
 
 func addLinkAttributes(device *resourceapi.Device, link netlink.Link) {
