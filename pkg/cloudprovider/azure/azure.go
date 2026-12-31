@@ -217,20 +217,23 @@ func (a *AzureInstance) GetDeviceConfig(id cloudprovider.DeviceIdentifiers) *api
 		}
 	}
 
-	// IPv6 rules and routes (only if non-link-local IPv6 addresses are configured)
-	ipv6Gw := getIPv6DefaultGateway(id.Name)
-	if ipv6Gw != "" && len(iface.IPv6.IPAddress) > 0 && iface.IPv6.IPAddress[0].PrivateIPAddress != "" &&
-		!isIPv6LinkLocal(iface.IPv6.IPAddress[0].PrivateIPAddress) {
-		ipv6Addr := iface.IPv6.IPAddress[0].PrivateIPAddress
-		config.Rules = append(config.Rules, apis.RuleConfig{
-			Source: ipv6Addr + "/128",
-			Table:  tableID,
-		})
-		config.Routes = append(config.Routes, apis.RouteConfig{
-			Destination: "::/0",
-			Gateway:     ipv6Gw,
-			Table:       tableID,
-		})
+	// Only query netlink if the first IMDS IPv6 address can use a gateway.
+	var ipv6Addr string
+	if len(iface.IPv6.IPAddress) > 0 {
+		ipv6Addr = iface.IPv6.IPAddress[0].PrivateIPAddress
+	}
+	if ipv6Addr != "" && !isIPv6LinkLocal(ipv6Addr) {
+		if ipv6Gw := getIPv6DefaultGateway(id.Name); ipv6Gw != "" {
+			config.Rules = append(config.Rules, apis.RuleConfig{
+				Source: ipv6Addr + "/128",
+				Table:  tableID,
+			})
+			config.Routes = append(config.Routes, apis.RouteConfig{
+				Destination: "::/0",
+				Gateway:     ipv6Gw,
+				Table:       tableID,
+			})
+		}
 	}
 
 	// Return nil if no rules/routes were generated
