@@ -97,4 +97,6 @@ Each ND MI300X v5 node has 8 AMD Instinct MI300X GPUs and 8 ConnectX-7 VFs acros
 | `4nic-same-numa` | 4 x 4 | 42.53 GB/s | 49.28 GB/s |
 | `8nic-all` | 8 x 8 | 67.73 GB/s | 78.81 GB/s |
 
-Same-NUMA NIC selection is ~7x faster than cross-NUMA at 4 GPU x 4 NIC, and scaling to all 8 NICs reaches ~78 GB/s, with no change except the claim template.
+At 4 GPUs and 4 NICs per worker, the same-NUMA run averaged about 7x the bus bandwidth of the cross-NUMA run. The 8 x 8 run changes both device counts.
+
+The supplied MI300X job requests 8 GPUs per worker and launches 16 MPI ranks across two workers. Switching to a four-NIC template changes only the NIC selection. For the 4 x 4 comparison, verify that each worker uses four GPUs on NUMA node 0 and check the rank-to-GPU mapping.
