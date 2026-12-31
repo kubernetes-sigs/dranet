@@ -55,7 +55,13 @@ Live `ResourceSlice` for one node (`resourceslice-dranet.yaml`):
 | `8nic-all` | all 8 RDMA NICs per worker | `rdma == true` |
 
 Apply templates and MPIJob per the shared [usage pattern](../README.md#usage-pattern);
-switch test cases by editing `resourceClaimTemplateName:` in `mpi-job.yaml`.
+edit `resourceClaimTemplateName` in `mpi-job.yaml` to change the NIC selection.
+
+The supplied job requests 8 GPUs per worker and launches 16 MPI ranks across
+two workers. Selecting either four-NIC template leaves those settings unchanged.
+For the 4 × 4 comparison, use four active GPUs on NUMA node 0 per worker
+and verify the rank-to-GPU mapping on both nodes. With this placement, the
+NICs on NUMA node 0 are local and those on NUMA node 1 are remote.
 
 ## Benchmark Results
 
@@ -79,8 +85,8 @@ below the per-NIC line rate; confining the claim to same-NUMA NICs keeps the
 aggregate near the single-HCA ceiling.
 
 **Scaling to all 8 NICs** — the 8 × 8 aggregate climbs past 78 GB/s, an order
-of magnitude above the cross-NUMA case on the same hardware, with no change
-except the claim template.
+of magnitude above the cross-NUMA case on the same hardware. This comparison
+changes both the GPU count and the NIC count per worker.
 
 **Isolation confirmed.** Each template injects exactly the allocated
 `/dev/infiniband/uverbsN` char devices into the pod:
